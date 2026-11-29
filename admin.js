@@ -1834,7 +1834,16 @@ function initAdminPortal() {
                     latestAdminData.users[uname].activated = true;
                     latestAdminData.users[uname].activationStatus = 'approved';
                     latestAdminData.users[uname].rejectionMessage = '';
+                    (latestAdminData.withdrawals || []).forEach((w) => {
+                        if (!w || w.username !== uname) return;
+                        const t = String(w.type || '').toLowerCase();
+                        const s = String(w.status || '').toLowerCase();
+                        if (!t.includes('bonus') && !t.includes('referral') && !s.includes('approved') && !s.includes('receipt') && !s.includes('rejected')) {
+                            w.status = Number(w.amount) === 199 || t.includes('199') ? '✓ Approved & Receipt Generated' : '✓ Approved & Activated';
+                        }
+                    });
                     lastRosterSig = '';
+                    lastUtrsSig = '';
                     renderAdminDashboard();
                 }
                 showAdminToast(`✓ Panel Approved & Started instantly for @${uname}`);
@@ -1852,7 +1861,16 @@ function initAdminPortal() {
                     latestAdminData.users[uname].activated = false;
                     latestAdminData.users[uname].activationStatus = 'rejected';
                     latestAdminData.users[uname].rejectionMessage = defaultRejectMsg;
+                    (latestAdminData.withdrawals || []).forEach((w) => {
+                        if (!w || w.username !== uname) return;
+                        const t = String(w.type || '').toLowerCase();
+                        const s = String(w.status || '').toLowerCase();
+                        if (!t.includes('bonus') && !t.includes('referral') && !s.includes('approved') && !s.includes('receipt') && !s.includes('rejected')) {
+                            w.status = '❌ Rejected (Invalid UTR)';
+                        }
+                    });
                     lastRosterSig = '';
+                    lastUtrsSig = '';
                     renderAdminDashboard();
                 }
                 showAdminToast(`✕ Payment Rejected for @${uname}`);
@@ -2730,8 +2748,17 @@ function initAdminPortal() {
                     latestAdminData.users[username].activationStatus = 'approved';
                     latestAdminData.users[username].rejectionMessage = note;
                 }
+                (latestAdminData?.withdrawals || []).forEach((w) => {
+                    if (!w || w.username !== username) return;
+                    const t = String(w.type || '').toLowerCase();
+                    const s = String(w.status || '').toLowerCase();
+                    if (!t.includes('bonus') && !t.includes('referral') && !s.includes('approved') && !s.includes('receipt') && !s.includes('rejected')) {
+                        w.status = Number(w.amount) === 199 || t.includes('199') ? '✓ Approved & Receipt Generated' : '✓ Approved & Activated';
+                    }
+                });
                 const updatedUser = latestAdminData?.users?.[username] || { ...userObj, activated: true, activationStatus: 'approved', rejectionMessage: note };
                 lastRosterSig = '';
+                lastUtrsSig = '';
                 renderAdminDashboard();
                 inspectUserModal(username, updatedUser, latestAdminData?.withdrawals, latestAdminData?.activityLogs);
                 showAdminToast(`✓ Panel Approved & Transactions Started for @${username}`);
@@ -2749,8 +2776,17 @@ function initAdminPortal() {
                     latestAdminData.users[username].activationStatus = 'rejected';
                     latestAdminData.users[username].rejectionMessage = rejectMsg;
                 }
+                (latestAdminData?.withdrawals || []).forEach((w) => {
+                    if (!w || w.username !== username) return;
+                    const t = String(w.type || '').toLowerCase();
+                    const s = String(w.status || '').toLowerCase();
+                    if (!t.includes('bonus') && !t.includes('referral') && !s.includes('approved') && !s.includes('receipt') && !s.includes('rejected')) {
+                        w.status = '❌ Rejected (Invalid UTR)';
+                    }
+                });
                 const updatedUser = latestAdminData?.users?.[username] || { ...userObj, activated: false, activationStatus: 'rejected', rejectionMessage: rejectMsg };
                 lastRosterSig = '';
+                lastUtrsSig = '';
                 renderAdminDashboard();
                 inspectUserModal(username, updatedUser, latestAdminData?.withdrawals, latestAdminData?.activityLogs);
                 showAdminToast(`✕ Payment Rejected — User notified to pay charges for @${username}`);
