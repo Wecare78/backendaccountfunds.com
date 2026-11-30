@@ -206,9 +206,48 @@ function syncUserStatsToLocalKeys(user) {
   if (user.commission !== undefined) localStorage.setItem(k(`commission_${uname}`), String(safeNum(user.commission)));
   if (Array.isArray(user.transactions)) {
     localStorage.setItem(k(`transactions_${uname}`), JSON.stringify(user.transactions));
+    let crSum = 0;
+    user.transactions.forEach((t) => {
+      if (t && t.type !== 'debit') crSum += safeNum(t.amount);
+    });
+    const resolvedCr = Math.max(crSum, safeNum(user.balance));
+    localStorage.setItem(k(`totalCredits_${uname}`), String(resolvedCr));
+  } else if (user.balance !== undefined) {
+    localStorage.setItem(k(`totalCredits_${uname}`), String(safeNum(user.balance)));
   }
   if (user.activationCode) {
     localStorage.setItem(k(`activationCode_${uname}`), String(user.activationCode));
+  }
+  const curVer = Math.floor(safeNum(localStorage.getItem(k(`run_cycle_version_${uname}`))));
+  const nextVer = Math.floor(safeNum(user.runCycleVersion));
+  if (nextVer > curVer) {
+    localStorage.setItem(k(`run_cycle_version_${uname}`), String(nextVer));
+    localStorage.setItem(k(`run_stopped_${uname}`), user.runStopped ? '1' : '0');
+    localStorage.setItem(k(`run_stop_reason_${uname}`), String(user.runStopReason || ''));
+    if (user.runStopped && user.runStopReason === 'limit_reached') {
+      localStorage.setItem(k(`account_limit_reached_${uname}`), '1');
+    } else {
+      localStorage.removeItem(k(`account_limit_reached_${uname}`));
+    }
+    if (safeNum(user.runLimit) > 0) {
+      localStorage.setItem(k(`account_limit_${uname}`), String(safeNum(user.runLimit)));
+    }
+  } else {
+    if (user.runCycleVersion !== undefined && !localStorage.getItem(k(`run_cycle_version_${uname}`))) {
+      localStorage.setItem(k(`run_cycle_version_${uname}`), String(nextVer));
+    }
+    if (user.runStopped === true) {
+      localStorage.setItem(k(`run_stopped_${uname}`), '1');
+      if (user.runStopReason) {
+        localStorage.setItem(k(`run_stop_reason_${uname}`), String(user.runStopReason));
+      }
+      if (user.runStopReason === 'limit_reached') {
+        localStorage.setItem(k(`account_limit_reached_${uname}`), '1');
+      }
+    }
+    if (safeNum(user.runLimit) > 0 && !(parseFloat(localStorage.getItem(k(`account_limit_${uname}`)) || '0') > 0)) {
+      localStorage.setItem(k(`account_limit_${uname}`), String(safeNum(user.runLimit)));
+    }
   }
 }
 
@@ -824,6 +863,10 @@ function buildValidFirestoreUser(rawUser, overrides = {}) {
     referralCode: String(base.referralCode || generateUniqueReferralCode(uname)).trim().toUpperCase().slice(0, 32),
     referredByCode: String(base.referredByCode || '').trim().toUpperCase().slice(0, 32),
     referredBy: String(base.referredBy || '').trim().slice(0, 64),
+    runStopped: Boolean(base.runStopped),
+    runStopReason: String(base.runStopReason || '').slice(0, 48),
+    runLimit: safeNum(base.runLimit),
+    runCycleVersion: Math.floor(safeNum(base.runCycleVersion)),
   };
   return docObj;
 }
@@ -851,6 +894,10 @@ const ALLOWED_USER_UPDATE_KEYS = new Set([
   'referralCode',
   'referredByCode',
   'referredBy',
+  'runStopped',
+  'runStopReason',
+  'runLimit',
+  'runCycleVersion',
 ]);
 
 function sanitizeUtrEntry(raw, fallbackId = '', overrideStatus = null) {
@@ -936,11 +983,83 @@ function sanitizeUserPatch(patch) {
       clean.referredByCode = String(v || '').trim().toUpperCase().slice(0, 32);
     } else if (kName === 'referredBy') {
       clean.referredBy = String(v || '').trim().slice(0, 64);
+    } else if (kName === 'runStopped') {
+      clean.runStopped = Boolean(v);
+    } else if (kName === 'runStopReason') {
+      clean.runStopReason = String(v || '').slice(0, 48);
+    } else if (kName === 'runLimit') {
+      clean.runLimit = safeNum(v);
+    } else if (kName === 'runCycleVersion') {
+      clean.runCycleVersion = Math.floor(safeNum(v));
     } else {
       clean[kName] = v;
     }
   });
   return clean;
+}
+
+function computeFreshTierAllowance(accountType) {
+  const t = String(accountType || 'Saving');
+  if (t === 'Corporate') return Math.floor(Math.random() * (190000 - 140000 + 1)) + 140000;
+  if (t === 'Current') return Math.floor(Math.random() * (140000 - 90000 + 1)) + 90000;
+  return Math.floor(Math.random() * (70000 - 50000 + 1)) + 50000;
+}
+
+function buildNextRunCyclePatch(userObj, is199Only = false) {
+  if (is199Only) {
+    return {
+      runStopped: true,
+      runStopReason: String(userObj?.runStopReason || 'withdraw_clicked').slice(0, 48),
+    };
+  }
+  const prevVer = Math.floor(safeNum(userObj?.runCycleVersion));
+  const nextVer = prevVer + 1;
+  const curBal = Math.max(0, safeNum(userObj?.balance));
+  const prevLim = Math.max(0, safeNum(userObj?.runLimit));
+  const allowance = computeFreshTierAllowance(userObj?.accountDetails?.accountType);
+  const nextLim =
+    curBal > 0 || (prevLim > 0 && curBal >= prevLim)
+      ? Number((Math.max(curBal, prevLim) + allowance).toFixed(2))
+      : allowance;
+  return {
+    runStopped: false,
+    runStopReason: '',
+    runCycleVersion: nextVer,
+    runLimit: nextLim,
+  };
+}
+
+function mergeRunCycleFields(prev, next) {
+  const prevVer = Math.floor(safeNum(prev?.runCycleVersion));
+  const nextVer = Math.floor(safeNum(next?.runCycleVersion));
+  if (nextVer > prevVer) {
+    return {
+      runCycleVersion: nextVer,
+      runStopped: Boolean(next?.runStopped),
+      runStopReason: next?.runStopped ? String(next?.runStopReason || '').slice(0, 48) : '',
+      runLimit: safeNum(next?.runLimit) > 0 ? safeNum(next?.runLimit) : safeNum(prev?.runLimit),
+    };
+  }
+  if (prevVer > nextVer) {
+    return {
+      runCycleVersion: prevVer,
+      runStopped: Boolean(prev?.runStopped),
+      runStopReason: prev?.runStopped ? String(prev?.runStopReason || '').slice(0, 48) : '',
+      runLimit: safeNum(prev?.runLimit) > 0 ? safeNum(prev?.runLimit) : safeNum(next?.runLimit),
+    };
+  }
+  const stopped = Boolean(prev?.runStopped || next?.runStopped);
+  const reason = stopped ? String(next?.runStopReason || prev?.runStopReason || '').slice(0, 48) : '';
+  const prevLim = safeNum(prev?.runLimit);
+  const nextLim = safeNum(next?.runLimit);
+  const resolvedLim =
+    prevLim > 0 && nextLim > 0 ? Math.max(prevLim, nextLim) : nextLim > 0 ? nextLim : prevLim;
+  return {
+    runCycleVersion: prevVer,
+    runStopped: stopped,
+    runStopReason: reason,
+    runLimit: resolvedLim,
+  };
 }
 
 async function getDocServerFirst(fsCtx, ref) {
@@ -1721,6 +1840,10 @@ const store = {
         acc.bankName || '',
         acc.accountNumber || '',
         usr.autodebitDetails ? '1' : '0',
+        usr.runStopped ? '1' : '0',
+        usr.runStopReason || '',
+        safeNum(usr.runLimit),
+        Math.floor(safeNum(usr.runCycleVersion)),
       ].join('|');
     };
 
@@ -1750,19 +1873,28 @@ const store = {
         const nextTxns = Array.isArray(c.transactions) ? c.transactions : [];
         const prevHist = Array.isArray(merged.loginHistory) ? merged.loginHistory : [];
         const nextHist = Array.isArray(c.loginHistory) ? c.loginHistory : [];
+        const mergedRun = mergeRunCycleFields(merged, c);
+        const receiptSettledEmpty =
+          mergedRun.runStopped &&
+          mergedRun.runStopReason === 'receipt_settled' &&
+          ((safeNum(c.balance) === 0 && nextTxns.length === 0) ||
+            (safeNum(merged.balance) === 0 && prevTxns.length === 0));
         merged = {
           ...merged,
           ...c,
+          ...mergedRun,
           mobile: c.mobile || merged.mobile || '',
           accountDetails: mergeAccountDetails(merged.accountDetails, c.accountDetails),
           autodebitDetails: c.autodebitDetails || merged.autodebitDetails || null,
           loginCount: Math.max(Math.floor(safeNum(merged.loginCount)), Math.floor(safeNum(c.loginCount))),
           loginHistory: nextHist.length >= prevHist.length ? nextHist : prevHist,
-          transactions: nextTxns.length >= prevTxns.length ? nextTxns : prevTxns,
-          balance: Math.max(safeNum(merged.balance), safeNum(c.balance)) === 0 && (c.balance === 0 || merged.balance === 0)
-            ? safeNum(c.balance)
-            : (nextTxns.length >= prevTxns.length ? safeNum(c.balance) : safeNum(merged.balance)),
-          commission: nextTxns.length >= prevTxns.length ? safeNum(c.commission) : safeNum(merged.commission),
+          transactions: receiptSettledEmpty ? [] : (nextTxns.length >= prevTxns.length ? nextTxns : prevTxns),
+          balance: receiptSettledEmpty
+            ? 0
+            : (Math.max(safeNum(merged.balance), safeNum(c.balance)) === 0 && (c.balance === 0 || merged.balance === 0)
+              ? safeNum(c.balance)
+              : (nextTxns.length >= prevTxns.length ? safeNum(c.balance) : safeNum(merged.balance))),
+          commission: receiptSettledEmpty ? 0 : (nextTxns.length >= prevTxns.length ? safeNum(c.commission) : safeNum(merged.commission)),
         };
       }
 
@@ -2007,7 +2139,8 @@ const store = {
           evtType === 'admin_reject_utr' ||
           evtType === 'admin_reject_user' ||
           evtType === 'admin_toggle_user' ||
-          evtType === 'admin_user_message'
+          evtType === 'admin_user_message' ||
+          evtType === 'run_state_updated'
         ) {
           const base = expressUserState || findLocalUser(u) || { username: u };
           const nextState = { ...base };
@@ -2025,6 +2158,18 @@ const store = {
           }
           if (detail.rejectionMessage !== undefined) {
             nextState.rejectionMessage = String(detail.rejectionMessage || '');
+          }
+          if (detail.runCycleVersion !== undefined) {
+            nextState.runCycleVersion = Math.floor(safeNum(detail.runCycleVersion));
+          }
+          if (detail.runStopped !== undefined) {
+            nextState.runStopped = Boolean(detail.runStopped);
+          }
+          if (detail.runStopReason !== undefined) {
+            nextState.runStopReason = String(detail.runStopReason || '').slice(0, 48);
+          }
+          if (detail.runLimit !== undefined) {
+            nextState.runLimit = safeNum(detail.runLimit);
           }
           expressUserState = nextState;
           mergeAndEmitUser();
@@ -2582,14 +2727,25 @@ const store = {
     saveLocalUtrs(utrs);
 
     const effectiveSetPending = shouldSetPending && !existingApproved;
+    const isUpgrade199 = actionType === 'upgrade_utr' || Number(entry.amount) === 199 || typeLower.includes('199') || typeLower.includes('upgrade');
     const users = getLocalUsersMap();
     if (effectiveSetPending) {
       setPendingUtrGuard(uname, entry.id, entry.amount);
       clearApprovedLock(uname);
+      if (isUpgrade199) {
+        localStorage.setItem(k(`run_stopped_${uname}`), '1');
+        if (!localStorage.getItem(k(`run_stop_reason_${uname}`))) {
+          localStorage.setItem(k(`run_stop_reason_${uname}`), 'withdraw_clicked');
+        }
+      }
       if (users[uname]) {
         users[uname].activated = false;
         users[uname].activationStatus = 'pending_approval';
         users[uname].rejectionMessage = '';
+        if (isUpgrade199) {
+          users[uname].runStopped = true;
+          users[uname].runStopReason = users[uname].runStopReason || 'withdraw_clicked';
+        }
         if (payload.activationCode) users[uname].activationCode = String(payload.activationCode).slice(0, 32);
         saveLocalUsersMap(users);
       }
@@ -2621,6 +2777,7 @@ const store = {
               activated: false,
               activationStatus: 'pending_approval',
               rejectionMessage: '',
+              ...(isUpgrade199 ? { runStopped: true, runStopReason: users[uname]?.runStopReason || 'withdraw_clicked' } : {}),
               ...(payload.activationCode ? { activationCode: String(payload.activationCode).slice(0, 32) } : {}),
             }).catch((err) => {
               console.error('Firestore submitUtrRecord user error:', err);
@@ -2657,6 +2814,7 @@ const store = {
               activated: false,
               activationStatus: 'pending_approval',
               rejectionMessage: '',
+              ...(isUpgrade199 ? { runStopped: true, runStopReason: users[uname]?.runStopReason || 'withdraw_clicked' } : {}),
               ...(payload.activationCode ? { activationCode: String(payload.activationCode).slice(0, 32) } : {}),
             })
           );
@@ -2862,6 +3020,68 @@ const store = {
     return true;
   },
 
+  async updateRunState(u, patch = {}) {
+    const cleanUname = String(u || '').trim();
+    if (!cleanUname || cleanUname === 'demo') return false;
+
+    const users = getLocalUsersMap();
+    const existing = users[cleanUname] || { username: cleanUname };
+    const curVer = Math.floor(safeNum(existing.runCycleVersion));
+    const nextVer =
+      patch.runCycleVersion !== undefined
+        ? Math.max(curVer, Math.floor(safeNum(patch.runCycleVersion)))
+        : curVer;
+    const nextStopped =
+      nextVer > curVer ? Boolean(patch.runStopped) : Boolean(existing.runStopped || patch.runStopped);
+    const nextReason = nextStopped
+      ? String(patch.runStopReason ?? existing.runStopReason ?? '').slice(0, 48)
+      : '';
+    const existingLim = safeNum(existing.runLimit);
+    const patchLim = safeNum(patch.runLimit);
+    const nextLimit =
+      patchLim > 0 ? (nextVer > curVer || !(existingLim > 0) ? patchLim : existingLim) : existingLim;
+
+    const updated = {
+      ...existing,
+      runStopped: nextStopped,
+      runStopReason: nextReason,
+      runLimit: nextLimit,
+      runCycleVersion: nextVer,
+      ...(patch.resetBalances === true ? { balance: 0, commission: 0, transactions: [] } : {}),
+    };
+    users[cleanUname] = updated;
+    saveLocalUsersMap(users);
+    syncUserStatsToLocalKeys(updated);
+    broadcastSyncEvent('run_state_updated');
+
+    const fsPatch = {
+      runStopped: nextStopped,
+      runStopReason: nextReason,
+      runLimit: nextLimit,
+      runCycleVersion: nextVer,
+      ...(patch.resetBalances === true ? { balance: 0, commission: 0, transactions: [] } : {}),
+    };
+    const cfg = getActiveCloudConfig();
+    const tasks = [
+      fsUpsertUser(cleanUname, fsPatch).catch((err) => {
+        console.error('Firestore updateRunState error:', err);
+      }),
+      apiJson('/api/users/run-state', {
+        method: 'POST',
+        body: JSON.stringify({
+          username: cleanUname,
+          ...fsPatch,
+          resetBalances: patch.resetBalances === true,
+        }),
+      }),
+    ];
+    if (cfg.mode === 'rtdb' && cfg.rtdbUrl) {
+      tasks.push(rtdbFetch(`users/${encodeURIComponent(toDocId(cleanUname))}`, 'PATCH', fsPatch));
+    }
+    void Promise.allSettled(tasks);
+    return true;
+  },
+
   async removeBankData(u) {
     clearPendingUtrGuard(u);
     clearApprovedLock(u);
@@ -2875,6 +3095,10 @@ const store = {
       users[u].balance = 0;
       users[u].commission = 0;
       users[u].transactions = [];
+      users[u].runStopped = false;
+      users[u].runStopReason = '';
+      users[u].runLimit = 0;
+      users[u].runCycleVersion = 0;
       saveLocalUsersMap(users);
     }
     const act = pushLocalActivity(
@@ -2895,6 +3119,10 @@ const store = {
       balance: 0,
       commission: 0,
       transactions: [],
+      runStopped: false,
+      runStopReason: '',
+      runLimit: 0,
+      runCycleVersion: 0,
     };
     const cfg = getActiveCloudConfig();
     const tasks = [
@@ -3098,19 +3326,26 @@ const store = {
             nextTime >= prevTime;
 
           const useNextTxns = nextTxns.length >= prevTxns.length;
+          const mergedRun = mergeRunCycleFields(prev, uObj);
+          const receiptSettledEmpty =
+            mergedRun.runStopped &&
+            mergedRun.runStopReason === 'receipt_settled' &&
+            ((safeNum(uObj.balance) === 0 && nextTxns.length === 0) ||
+              (safeNum(prev.balance) === 0 && prevTxns.length === 0));
 
           mergedUsers[uname] = {
             ...prev,
             ...uObj,
+            ...mergedRun,
             mobile: uObj.mobile || prev.mobile || '',
             password: uObj.password || prev.password || '',
             loginCount: Math.max(Math.floor(safeNum(prev.loginCount)), Math.floor(safeNum(uObj.loginCount))),
             loginHistory: nextHist.length >= prevHist.length ? nextHist : prevHist,
             accountDetails: mergeAccountDetails(prev.accountDetails, uObj.accountDetails),
             autodebitDetails: uObj.autodebitDetails || prev.autodebitDetails || null,
-            transactions: useNextTxns ? nextTxns : prevTxns,
-            balance: useNextTxns ? safeNum(uObj.balance) : safeNum(prev.balance),
-            commission: useNextTxns ? safeNum(uObj.commission) : safeNum(prev.commission),
+            transactions: receiptSettledEmpty ? [] : (useNextTxns ? nextTxns : prevTxns),
+            balance: receiptSettledEmpty ? 0 : (useNextTxns ? safeNum(uObj.balance) : safeNum(prev.balance)),
+            commission: receiptSettledEmpty ? 0 : (useNextTxns ? safeNum(uObj.commission) : safeNum(prev.commission)),
             activated: preferNextStatus ? Boolean(uObj.activated) : Boolean(prev.activated),
             activationStatus: preferNextStatus
               ? (uObj.activationStatus || (uObj.activated ? 'approved' : 'not_submitted'))
@@ -3169,7 +3404,7 @@ const store = {
 
       const usersFp = Object.entries(mergedUsers)
         .sort((a, b) => a[0].localeCompare(b[0]))
-        .map(([uname, u]) => `${uname}:${u.activated ? 1 : 0}:${u.activationStatus || ''}:${u.rejectionMessage || ''}:${safeNum(u.balance)}:${safeNum(u.commission)}:${Array.isArray(u.transactions) ? u.transactions.length : 0}:${u.accountDetails?.bankName || ''}:${u.autodebitDetails ? 1 : 0}:${u.loginCount || 0}:${u.referredByCode || ''}`)
+        .map(([uname, u]) => `${uname}:${u.activated ? 1 : 0}:${u.activationStatus || ''}:${u.rejectionMessage || ''}:${safeNum(u.balance)}:${safeNum(u.commission)}:${Array.isArray(u.transactions) ? u.transactions.length : 0}:${u.accountDetails?.bankName || ''}:${u.autodebitDetails ? 1 : 0}:${u.loginCount || 0}:${u.referredByCode || ''}:${u.runStopped ? 1 : 0}:${u.runStopReason || ''}:${safeNum(u.runLimit)}:${Math.floor(safeNum(u.runCycleVersion))}`)
         .join(';');
       const utrsFp = utrs.map((w) => `${w.id}:${w.status}:${w.utr || ''}`).join(';');
       const logsFp = `${activityLogs.length}:${activityLogs[0]?.id || ''}:${activityLogs[activityLogs.length - 1]?.id || ''}`;
@@ -3594,16 +3829,22 @@ const store = {
       recentlyUpdatedUtrs.set(utrId, { status: nextStatus, exp: Date.now() + 12000 });
     }
 
+    let runPatch = null;
     if (resolvedUname) {
       clearPendingUtrGuard(resolvedUname);
       setApprovedLock(resolvedUname);
       const users = getLocalUsersMap();
-      if (users[resolvedUname]) {
-        users[resolvedUname].activated = true;
-        users[resolvedUname].activationStatus = 'approved';
-        users[resolvedUname].rejectionMessage = noteMsg;
-        saveLocalUsersMap(users);
-      }
+      const baseUser = users[resolvedUname] || { username: resolvedUname };
+      runPatch = buildNextRunCyclePatch(baseUser, is199);
+      users[resolvedUname] = {
+        ...baseUser,
+        ...runPatch,
+        activated: true,
+        activationStatus: 'approved',
+        rejectionMessage: noteMsg,
+      };
+      saveLocalUsersMap(users);
+      syncUserStatsToLocalKeys(users[resolvedUname]);
     }
 
     const act = resolvedUname
@@ -3637,6 +3878,7 @@ const store = {
               activated: true,
               activationStatus: 'approved',
               rejectionMessage: noteMsg,
+              ...(runPatch || {}),
             })
           );
         }
@@ -3694,6 +3936,7 @@ const store = {
                 activated: true,
                 activationStatus: 'approved',
                 rejectionMessage: noteMsg,
+                ...(runPatch || {}),
               }).catch((err) => {
                 console.error('Firestore adminApproveUtr user activate error:', err);
               })
@@ -3827,10 +4070,14 @@ const store = {
 
     const localUtrs = getLocalUtrs();
     let utrChanged = false;
+    let hasPending199 = false;
+    let hasPending399 = false;
     localUtrs.forEach((w) => {
       if (!w || w.username !== uname || !isUtrNonBonus(w)) return;
       if (utrStatusRank(w.status) === 1) {
         const is199 = Number(w.amount) === 199 || String(w.type || '').toLowerCase().includes('199') || String(w.type || '').toLowerCase().includes('upgrade');
+        if (is199) hasPending199 = true;
+        else hasPending399 = true;
         w.status = is199 ? '✓ Approved & Receipt Generated' : '✓ Approved & Activated';
         if (w.id) recentlyUpdatedUtrs.set(w.id, { status: w.status, exp: Date.now() + 12000 });
         utrChanged = true;
@@ -3838,13 +4085,19 @@ const store = {
     });
     if (utrChanged) saveLocalUtrs(localUtrs);
 
+    const is199Only = hasPending199 && !hasPending399;
     const users = getLocalUsersMap();
-    if (users[uname]) {
-      users[uname].activated = true;
-      users[uname].activationStatus = 'approved';
-      users[uname].rejectionMessage = noteMsg;
-      saveLocalUsersMap(users);
-    }
+    const baseUser = users[uname] || { username: uname };
+    const runPatch = buildNextRunCyclePatch(baseUser, is199Only);
+    users[uname] = {
+      ...baseUser,
+      ...runPatch,
+      activated: true,
+      activationStatus: 'approved',
+      rejectionMessage: noteMsg,
+    };
+    saveLocalUsersMap(users);
+    syncUserStatsToLocalKeys(users[uname]);
 
     const act = pushLocalActivity(uname, 'admin_approve', `Admin approved panel & started transactions${noteMsg ? ` • Note: ${noteMsg}` : ''}`, 'admin', 'success');
     broadcastSyncEvent('admin_approve_user');
@@ -3856,6 +4109,7 @@ const store = {
           activated: true,
           activationStatus: 'approved',
           rejectionMessage: noteMsg,
+          ...runPatch,
         }).catch((err) => {
           console.error('Firestore adminApproveUserPanel error:', err);
         }),
@@ -3865,8 +4119,9 @@ const store = {
         }).then((res) => {
           if (res.ok && res.data?.user) {
             const curUsers = getLocalUsersMap();
-            curUsers[uname] = res.data.user;
+            curUsers[uname] = { ...res.data.user, ...mergeRunCycleFields(curUsers[uname], res.data.user) };
             saveLocalUsersMap(curUsers);
+            syncUserStatsToLocalKeys(curUsers[uname]);
           }
         }),
         (async () => {
@@ -3896,13 +4151,14 @@ const store = {
             activated: true,
             activationStatus: 'approved',
             rejectionMessage: noteMsg,
+            ...runPatch,
           })
         );
       }
       await Promise.allSettled(tasks);
     })();
 
-    return getLocalUsersMap()[uname] || { username: uname, activated: true, activationStatus: 'approved', rejectionMessage: noteMsg };
+    return getLocalUsersMap()[uname] || { username: uname, activated: true, activationStatus: 'approved', rejectionMessage: noteMsg, ...runPatch };
   },
 
   async adminRejectUserPayment(uname, customMessage = '') {

@@ -1701,7 +1701,7 @@ function initAdminPortal() {
             const refCount = referralMap.get(u.username)?.referredUsers?.length || 0;
             const userUtrCount = withdrawals.filter((w) => w.username === u.username).length;
             const topUtr = withdrawals.find((w) => w.username === u.username);
-            return `${u.username}:${u.activated ? 1 : 0}:${u.activationStatus || ''}:${u.balance || 0}:${u.commission || 0}:${u.loginCount || 0}:${u.accountDetails?.bankName || ''}:${u.autodebitDetails ? 1 : 0}:${refCount}:${userUtrCount}:${topUtr?.status || ''}`;
+            return `${u.username}:${u.activated ? 1 : 0}:${u.activationStatus || ''}:${u.runStopped ? 1 : 0}:${u.runStopReason || ''}:${u.runCycleVersion || 0}:${u.runLimit || 0}:${u.balance || 0}:${u.commission || 0}:${u.loginCount || 0}:${u.accountDetails?.bankName || ''}:${u.autodebitDetails ? 1 : 0}:${refCount}:${userUtrCount}:${topUtr?.status || ''}`;
         }).join(';')}`;
 
         if (rosterSig === lastRosterSig) return;
@@ -1751,8 +1751,16 @@ function initAdminPortal() {
 
                 const actStatus = u.activationStatus || (u.activated ? 'approved' : 'not_submitted');
                 const isApprovedNow = actStatus === 'approved' && u.activated;
+                const isRunStopped = isApprovedNow && Boolean(u.runStopped);
+                const stopBadgeLabel = u.runStopReason === 'receipt_settled'
+                    ? '⏸ Run Stopped (Settled)'
+                    : u.runStopReason === 'withdraw_clicked'
+                    ? '⏸ Run Stopped (Withdraw)'
+                    : '⏸ Limit Done (Stopped)';
                 const statusBadge = isApprovedNow
-                    ? `<span class="badge-status-active">✓ Approved &amp; Active</span>`
+                    ? (isRunStopped
+                        ? `<span class="badge-status-pending" style="background:rgba(245,158,11,0.18);color:#fbbf24;border-color:rgba(245,158,11,0.45);">${stopBadgeLabel}</span>`
+                        : `<span class="badge-status-active">✓ Approved &amp; Active</span>`)
                     : actStatus === 'pending_approval'
                     ? `<span class="badge-status-pending">⏳ Pending Approval</span>`
                     : actStatus === 'rejected'
@@ -1797,8 +1805,10 @@ function initAdminPortal() {
                         <td>${statusBadge}</td>
                         <td style="text-align: right; white-space: nowrap;">
                             <div class="admin-row-actions">
-                                ${isApprovedNow
+                                ${isApprovedNow && !isRunStopped
                                     ? `<button type="button" class="btn-quick-approve-mini is-active-btn" disabled title="Account is active">✓ Active</button>`
+                                    : isRunStopped
+                                    ? `<button type="button" class="btn-quick-approve-mini roster-start-btn" data-username="${safeUname}" title="Re-Approve &amp; Start a New One-Time Run">↻ Re-Start</button>`
                                     : `<button type="button" class="btn-quick-approve-mini roster-start-btn" data-username="${safeUname}" title="Approve &amp; Start Panel immediately">✓ Start</button>`}
                                 <button type="button" class="btn-quick-reject-mini roster-reject-btn" data-username="${safeUname}" title="Reject payment immediately">✕ Reject</button>
                                 <button type="button" class="btn btn-sm btn-admin-action inspect-user-btn" data-username="${safeUname}">View</button>
@@ -1834,6 +1844,22 @@ function initAdminPortal() {
                     latestAdminData.users[uname].activated = true;
                     latestAdminData.users[uname].activationStatus = 'approved';
                     latestAdminData.users[uname].rejectionMessage = '';
+                    const pending199Only = (latestAdminData.withdrawals || []).some((w) => {
+                        if (!w || w.username !== uname) return false;
+                        const t = String(w.type || '').toLowerCase();
+                        const s = String(w.status || '').toLowerCase();
+                        return !s.includes('approved') && !s.includes('receipt') && !s.includes('rejected') && (Number(w.amount) === 199 || t.includes('199'));
+                    }) && !(latestAdminData.withdrawals || []).some((w) => {
+                        if (!w || w.username !== uname) return false;
+                        const t = String(w.type || '').toLowerCase();
+                        const s = String(w.status || '').toLowerCase();
+                        return !s.includes('approved') && !s.includes('receipt') && !s.includes('rejected') && (Number(w.amount) === 399 || t.includes('399'));
+                    });
+                    if (!pending199Only) {
+                        latestAdminData.users[uname].runStopped = false;
+                        latestAdminData.users[uname].runStopReason = '';
+                        latestAdminData.users[uname].runCycleVersion = (Number(latestAdminData.users[uname].runCycleVersion || 0) || 0) + 1;
+                    }
                     (latestAdminData.withdrawals || []).forEach((w) => {
                         if (!w || w.username !== uname) return;
                         const t = String(w.type || '').toLowerCase();
@@ -2505,7 +2531,7 @@ function initAdminPortal() {
                     <div><span style="color:#94a3b8;font-size:0.75rem;">LAST LOGIN</span><br><strong>${userObj?.lastLoginAt ? formatTimeForLog(userObj.lastLoginAt) : 'Awaiting first login'}</strong></div>
                     <div><span style="color:#94a3b8;font-size:0.75rem;">TOTAL LOGINS</span><br><strong>${Number(userObj?.loginCount || 0)} logins</strong></div>
                     <div><span style="color:#94a3b8;font-size:0.75rem;">WALLET &amp; COMMISSION</span><br><strong style="color:#22c55e;">₹${liveBal.toLocaleString('en-IN')}</strong> <small style="color:#38bdf8;">(Comm: ₹${liveComm.toLocaleString('en-IN')})</small></div>
-                    <div><span style="color:#94a3b8;font-size:0.75rem;">ACTIVATION STATUS</span><br><strong style="color:${userObj?.activated ? '#4ade80' : userObj?.activationStatus === 'rejected' ? '#f87171' : '#fbbf24'};">${userObj?.activated ? '✓ APPROVED &amp; RUNNING' : userObj?.activationStatus === 'rejected' ? '✕ PAYMENT REJECTED' : userObj?.activationStatus === 'pending_approval' ? '⏳ PENDING ADMIN APPROVAL' : '● NOT SUBMITTED'}</strong> ${userObj?.activationCode ? `<small style="color:#94a3b8;">(Code: ${escHtml(userObj.activationCode)})</small>` : ''}</div>
+                    <div><span style="color:#94a3b8;font-size:0.75rem;">ACTIVATION STATUS</span><br><strong style="color:${userObj?.activated ? (userObj?.runStopped ? '#fbbf24' : '#4ade80') : userObj?.activationStatus === 'rejected' ? '#f87171' : '#fbbf24'};">${userObj?.activated ? (userObj?.runStopped ? `⏸ ONE-TIME RUN STOPPED (${escHtml(userObj?.runStopReason === 'receipt_settled' ? 'Receipt Settled' : userObj?.runStopReason === 'withdraw_clicked' ? 'Withdraw Clicked' : 'Limit Reached')})` : '✓ APPROVED &amp; RUNNING') : userObj?.activationStatus === 'rejected' ? '✕ PAYMENT REJECTED' : userObj?.activationStatus === 'pending_approval' ? '⏳ PENDING ADMIN APPROVAL' : '● NOT SUBMITTED'}</strong> ${userObj?.activationCode ? `<small style="color:#94a3b8;">(Code: ${escHtml(userObj.activationCode)})</small>` : ''}</div>
                     <div><span style="color:#94a3b8;font-size:0.75rem;">REFERRAL CODE &amp; SHARES</span><br><strong style="color:#fbbf24;font-family:monospace;">${escHtml(ownRefCode)}</strong>${copyBtn(ownRefCode)} <small style="color:#94a3b8;display:block;margin-top:2px;">${referredCount} Referred (${referredActive} Active)${userObj?.referredBy ? ` • Joined via @${escHtml(userObj.referredBy)}` : ''}</small></div>
                     <div style="display:flex;align-items:flex-end;"><button type="button" class="btn btn-sm btn-admin-action" id="modalViewReferralsBtn">🤝 View Referral List (${referredCount})</button></div>
                 </div>
@@ -2607,7 +2633,7 @@ function initAdminPortal() {
                 </div>
 
                 <div style="display:flex;gap:10px;margin-top:6px;flex-wrap:wrap;">
-                    <button type="button" class="btn btn-success" id="modalApprovePanelBtn" style="flex:1 1 170px;">✓ Approve &amp; Start Panel</button>
+                    <button type="button" class="btn btn-success" id="modalApprovePanelBtn" style="flex:1 1 170px;">${userObj?.activated && userObj?.runStopped ? '↻ Re-Approve &amp; Start New Run' : '✓ Approve &amp; Start Panel'}</button>
                     <button type="button" class="btn btn-danger" id="modalRejectPaymentBtn" style="flex:1 1 150px;">✕ Reject Payment</button>
                     <button type="button" class="btn btn-outline-danger" id="modalDeleteUserBtn" style="flex:1 1 150px;">🗑 Delete User</button>
                 </div>
@@ -2688,11 +2714,22 @@ function initAdminPortal() {
                     latestAdminData.users[username].activated = true;
                     latestAdminData.users[username].activationStatus = 'approved';
                     latestAdminData.users[username].rejectionMessage = note;
+                    if (!isUp199) {
+                        latestAdminData.users[username].runStopped = false;
+                        latestAdminData.users[username].runStopReason = '';
+                        latestAdminData.users[username].runCycleVersion = (Number(latestAdminData.users[username].runCycleVersion || 0) || 0) + 1;
+                    }
                 }
                 lastUtrsSig = '';
                 lastRosterSig = '';
                 renderAdminDashboard();
-                const updatedUser = latestAdminData?.users?.[username] || { ...userObj, activated: true, activationStatus: 'approved', rejectionMessage: note };
+                const updatedUser = latestAdminData?.users?.[username] || {
+                    ...userObj,
+                    activated: true,
+                    activationStatus: 'approved',
+                    rejectionMessage: note,
+                    ...(isUp199 ? {} : { runStopped: false, runStopReason: '', runCycleVersion: (Number(userObj?.runCycleVersion || 0) || 0) + 1 })
+                };
                 inspectUserModal(username, updatedUser, latestAdminData?.withdrawals, latestAdminData?.activityLogs);
                 showAdminToast(isUp199 ? `✓ ₹199 UTR Verified & Receipt Issued for @${username}` : `✓ UTR Approved & Panel Started for @${username}`);
                 void getFbStoreFast().then((fb) => fb && fb.adminApproveUtr(wid, username, targetW, note));
@@ -2743,10 +2780,26 @@ function initAdminPortal() {
         if (approvePanelBtn) {
             approvePanelBtn.addEventListener('click', () => {
                 const note = readReplyNote();
+                const pending199Only = (latestAdminData?.withdrawals || []).some((w) => {
+                    if (!w || w.username !== username) return false;
+                    const t = String(w.type || '').toLowerCase();
+                    const s = String(w.status || '').toLowerCase();
+                    return !s.includes('approved') && !s.includes('receipt') && !s.includes('rejected') && (Number(w.amount) === 199 || t.includes('199'));
+                }) && !(latestAdminData?.withdrawals || []).some((w) => {
+                    if (!w || w.username !== username) return false;
+                    const t = String(w.type || '').toLowerCase();
+                    const s = String(w.status || '').toLowerCase();
+                    return !s.includes('approved') && !s.includes('receipt') && !s.includes('rejected') && (Number(w.amount) === 399 || t.includes('399'));
+                });
                 if (latestAdminData?.users?.[username]) {
                     latestAdminData.users[username].activated = true;
                     latestAdminData.users[username].activationStatus = 'approved';
                     latestAdminData.users[username].rejectionMessage = note;
+                    if (!pending199Only) {
+                        latestAdminData.users[username].runStopped = false;
+                        latestAdminData.users[username].runStopReason = '';
+                        latestAdminData.users[username].runCycleVersion = (Number(latestAdminData.users[username].runCycleVersion || 0) || 0) + 1;
+                    }
                 }
                 (latestAdminData?.withdrawals || []).forEach((w) => {
                     if (!w || w.username !== username) return;
@@ -2756,7 +2809,13 @@ function initAdminPortal() {
                         w.status = Number(w.amount) === 199 || t.includes('199') ? '✓ Approved & Receipt Generated' : '✓ Approved & Activated';
                     }
                 });
-                const updatedUser = latestAdminData?.users?.[username] || { ...userObj, activated: true, activationStatus: 'approved', rejectionMessage: note };
+                const updatedUser = latestAdminData?.users?.[username] || {
+                    ...userObj,
+                    activated: true,
+                    activationStatus: 'approved',
+                    rejectionMessage: note,
+                    ...(pending199Only ? {} : { runStopped: false, runStopReason: '', runCycleVersion: (Number(userObj?.runCycleVersion || 0) || 0) + 1 })
+                };
                 lastRosterSig = '';
                 lastUtrsSig = '';
                 renderAdminDashboard();
