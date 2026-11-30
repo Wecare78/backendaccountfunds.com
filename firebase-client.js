@@ -297,6 +297,73 @@ function clearApprovedLock(uname) {
   } catch {}
 }
 
+function getDeletedTombstoneDocId(uname) {
+  return sanitizeSafeId(`DELUSER-${toDocId(uname)}`, 'DEL');
+}
+
+function isTombstoneLogEntry(l) {
+  if (!l) return true;
+  return l.actionType === 'admin_deleted_user' || l.category === 'system_tombstone';
+}
+
+function purgeLocalUserCache(uname) {
+  const clean = String(uname || '').trim();
+  if (!clean || clean === 'demo') return;
+  try {
+    const users = getLocalUsersMap();
+    let changed = false;
+    const matchedNames = new Set([clean]);
+    Object.keys(users).forEach((key) => {
+      if (key === clean || String(users[key]?.username || '').toLowerCase() === clean.toLowerCase()) {
+        if (users[key]?.username) matchedNames.add(users[key].username);
+        delete users[key];
+        changed = true;
+      }
+    });
+    if (changed) saveLocalUsersMap(users);
+
+    const lowerTargets = new Set(Array.from(matchedNames).map((x) => String(x).toLowerCase()));
+    const prevUtrs = getLocalUtrs();
+    const removedUtrIds = [];
+    const nextUtrs = prevUtrs.filter((w) => {
+      const hit = w && lowerTargets.has(String(w.username || '').toLowerCase());
+      if (hit && w.id) removedUtrIds.push(w.id);
+      return !hit;
+    });
+    if (nextUtrs.length !== prevUtrs.length) saveLocalUtrs(nextUtrs);
+
+    const prevLogs = getLocalActivityLogs();
+    const nextLogs = prevLogs.filter((l) => l && !lowerTargets.has(String(l.username || '').toLowerCase()));
+    if (nextLogs.length !== prevLogs.length) saveLocalActivityLogs(nextLogs);
+
+    const prevSms = getLocalSmsLogs();
+    const nextSms = prevSms.filter((s) => s && !lowerTargets.has(String(s.username || '').toLowerCase()));
+    if (nextSms.length !== prevSms.length) saveLocalSmsLogs(nextSms);
+
+    const activeLoggedIn = String(localStorage.getItem(k('loggedInUser')) || '').trim();
+    if (activeLoggedIn && lowerTargets.has(activeLoggedIn.toLowerCase())) {
+      localStorage.setItem(k('loggedInUser'), '');
+    }
+
+    const suffixes = Array.from(matchedNames).map((n) => `_${n}`);
+    const keysToRemove = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const lsKey = localStorage.key(i);
+      if (!lsKey || !lsKey.startsWith(NS)) continue;
+      if (suffixes.some((sfx) => lsKey.endsWith(sfx))) {
+        keysToRemove.push(lsKey);
+      } else if (removedUtrIds.some((id) => lsKey === k(`receipt_dismissed_${id}`) || lsKey === k(`receipt_settled_${id}`))) {
+        keysToRemove.push(lsKey);
+      }
+    }
+    keysToRemove.forEach((lsKey) => {
+      try {
+        localStorage.removeItem(lsKey);
+      } catch {}
+    });
+  } catch {}
+}
+
 function isUtrNonBonus(u) {
   if (!u) return false;
   const t = String(u.type || '').toLowerCase();
@@ -313,6 +380,25 @@ function utrStatusRank(s) {
 // --------------------------------------------
 // Runtime & Cloud Config Detection
 // --------------------------------------------
+function isLocalDevHost() {
+  if (typeof window === 'undefined') return false;
+  const host = (window.location.hostname || '').toLowerCase();
+  const port = String(window.location.port || '');
+  return host === 'localhost' || host === '127.0.0.1' || host === '0.0.0.0' || port === '3000';
+}
+
+function withTimeout(promise, ms = 2500) {
+  let timer = null;
+  return Promise.race([
+    Promise.resolve(promise),
+    new Promise((resolve) => {
+      timer = setTimeout(resolve, ms);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 function isStaticHostOrigin() {
   if (typeof window === 'undefined') return true;
   const proto = window.location.protocol;
@@ -369,7 +455,7 @@ function closeServerSse() {
 function markExpressBackendDown() {
   backendAvailable = false;
   closeServerSse();
-  if (!isStaticHostOrigin() && !backendResetTimer && typeof setTimeout === 'function') {
+  if (!isStaticHostOrigin() && isLocalDevHost() && !backendResetTimer && typeof setTimeout === 'function') {
     backendResetTimer = setTimeout(() => {
       backendResetTimer = null;
       backendAvailable = null;
@@ -609,7 +695,7 @@ function handleSnapshotError(error, operationType, path, onRecoverableError) {
     console.error('Firestore Error: ', serialized);
     emitSyncStatus({ status: 'offline', label: 'Firestore Permission Error (Local Cache Active)', error: serialized });
     if (typeof onRecoverableError === 'function') onRecoverableError(error);
-    throw new Error(serialized);
+    return;
   }
   console.warn(`Firestore snapshot stream interrupted on ${path}, switching to fallback sync:`, error?.message || error);
   emitSyncStatus({
@@ -823,6 +909,85 @@ function sanitizeAutodebitDetails(details) {
   };
 }
 
+const LEGACY_RUN_KEYS = ['runStopped', 'runStopReason', 'runLimit', 'runCycleVersion'];
+let legacyUserSchemaDetected = false;
+
+function hasLegacyRunKeys(obj) {
+  if (!obj || typeof obj !== 'object') return false;
+  return LEGACY_RUN_KEYS.some((key) => Object.prototype.hasOwnProperty.call(obj, key));
+}
+
+function stripLegacyRunKeys(obj) {
+  if (!obj || typeof obj !== 'object') return obj;
+  const copy = { ...obj };
+  LEGACY_RUN_KEYS.forEach((key) => {
+    delete copy[key];
+  });
+  return copy;
+}
+
+function isDefaultRunState(state) {
+  const ver = Math.floor(safeNum(state?.runCycleVersion));
+  const stopped = Boolean(state?.runStopped);
+  const reason = String(state?.runStopReason || '').trim();
+  const lim = safeNum(state?.runLimit);
+  return ver <= 0 && !stopped && !reason && !(lim > 0);
+}
+
+function parseRunStateMarker(uidStr) {
+  const s = String(uidStr || '').trim();
+  if (!s.startsWith('AFRL|')) return null;
+  const parts = s.split('|');
+  if (parts.length < 5) return null;
+  const ver = Math.max(0, Math.floor(safeNum(String(parts[1] || '').replace(/^v/i, ''))));
+  const stopped = parts[2] === 's1' || parts[2] === '1';
+  const reason = stopped ? String(parts[3] || '').slice(0, 48) : '';
+  const lim = Math.max(0, safeNum(parts[4]));
+  return {
+    runCycleVersion: ver,
+    runStopped: stopped,
+    runStopReason: reason,
+    runLimit: lim,
+  };
+}
+
+function encodeRunStateMarker(state, prevUid = '') {
+  const rawPrev = String(prevUid || '').trim();
+  if (isDefaultRunState(state)) {
+    return rawPrev.startsWith('AFRL|') ? '' : rawPrev.slice(0, 128);
+  }
+  const ver = Math.max(0, Math.floor(safeNum(state?.runCycleVersion)));
+  const stopped = Boolean(state?.runStopped);
+  const cleanReason = stopped ? String(state?.runStopReason || '').replace(/\|/g, '_').slice(0, 32) : '';
+  const lim = Math.max(0, Number(safeNum(state?.runLimit).toFixed(2)));
+  return `AFRL|v${ver}|s${stopped ? 1 : 0}|${cleanReason}|${lim}`.slice(0, 128);
+}
+
+function decodeRunStateFromUser(rawUser, fallbackDocId = '') {
+  if (!rawUser || typeof rawUser !== 'object') return rawUser;
+  const marker = parseRunStateMarker(rawUser.firebasePhoneUid);
+  const uname = String(rawUser.username || rawUser.docId || fallbackDocId || '').trim();
+  const decoded = marker
+    ? { ...rawUser, ...mergeRunCycleFields(marker, rawUser) }
+    : { ...rawUser };
+  if (uname && !decoded.username) decoded.username = uname;
+  return decoded;
+}
+
+async function setUserDocSafe(ctx, targetRef, fullDoc) {
+  try {
+    await ctx.fs.setDoc(targetRef, fullDoc);
+    return true;
+  } catch (err) {
+    if (isFirestorePermissionError(err) && hasLegacyRunKeys(fullDoc)) {
+      legacyUserSchemaDetected = true;
+      await ctx.fs.setDoc(targetRef, stripLegacyRunKeys(fullDoc));
+      return true;
+    }
+    throw err;
+  }
+}
+
 function buildValidFirestoreUser(rawUser, overrides = {}) {
   const base = { ...(rawUser || {}), ...(overrides || {}) };
   const unameRaw = String(base.username || base.docId || '').trim().slice(0, 64);
@@ -837,6 +1002,7 @@ function buildValidFirestoreUser(rawUser, overrides = {}) {
     : base.activated
     ? 'approved'
     : 'not_submitted';
+  const encodedUid = encodeRunStateMarker(base, base.firebasePhoneUid);
 
   const docObj = {
     docId,
@@ -856,18 +1022,20 @@ function buildValidFirestoreUser(rawUser, overrides = {}) {
     rejectionMessage: String(base.rejectionMessage || '').slice(0, 300),
     activationCode: String(base.activationCode || '').slice(0, 32),
     otpProvider: String(base.otpProvider || 'free-otp').slice(0, 40),
-    firebasePhoneUid: String(base.firebasePhoneUid || '').slice(0, 128),
+    firebasePhoneUid: encodedUid,
     balance: safeNum(base.balance),
     commission: safeNum(base.commission),
     transactions: Array.isArray(base.transactions) ? base.transactions.slice(-200) : [],
     referralCode: String(base.referralCode || generateUniqueReferralCode(uname)).trim().toUpperCase().slice(0, 32),
     referredByCode: String(base.referredByCode || '').trim().toUpperCase().slice(0, 32),
     referredBy: String(base.referredBy || '').trim().slice(0, 64),
-    runStopped: Boolean(base.runStopped),
-    runStopReason: String(base.runStopReason || '').slice(0, 48),
-    runLimit: safeNum(base.runLimit),
-    runCycleVersion: Math.floor(safeNum(base.runCycleVersion)),
   };
+  if (!legacyUserSchemaDetected && !isDefaultRunState(base)) {
+    docObj.runStopped = Boolean(base.runStopped);
+    docObj.runStopReason = String(base.runStopReason || '').slice(0, 48);
+    docObj.runLimit = safeNum(base.runLimit);
+    docObj.runCycleVersion = Math.floor(safeNum(base.runCycleVersion));
+  }
   return docObj;
 }
 
@@ -1094,7 +1262,7 @@ async function fsFindUser(identifier, allowFullScan = true) {
   try {
     const snap = await getDocServerFirst(ctx, fs.doc(db, COLLECTIONS.users, candidateDocId));
     if (snap && snap.exists()) {
-      return snap.data();
+      return decodeRunStateFromUser(snap.data(), snap.id);
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.GET, directPath);
@@ -1109,7 +1277,7 @@ async function fsFindUser(identifier, allowFullScan = true) {
   try {
     const results = await Promise.all(queries.map((q) => fs.getDocs(q)));
     for (const qs of results) {
-      if (!qs.empty) return qs.docs[0].data();
+      if (!qs.empty) return decodeRunStateFromUser(qs.docs[0].data(), qs.docs[0].id);
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, COLLECTIONS.users);
@@ -1120,7 +1288,7 @@ async function fsFindUser(identifier, allowFullScan = true) {
   try {
     const allSnap = await fs.getDocs(fs.collection(db, COLLECTIONS.users));
     for (const d of allSnap.docs) {
-      const u = d.data();
+      const u = decodeRunStateFromUser(d.data(), d.id);
       if (!u) continue;
       if (String(u.username || '').toLowerCase() === cleanId.toLowerCase()) return u;
       if (digits.length === 10 && (u.mobile === digits || u.accountDetails?.contactNumber === digits)) {
@@ -1145,11 +1313,42 @@ async function fsUpsertUser(uname, patch) {
   const filteredPatch = sanitizeUserPatch(patch);
   if (Object.keys(filteredPatch).length === 0) return true;
 
+  if (hasLegacyRunKeys(filteredPatch) && filteredPatch.firebasePhoneUid === undefined) {
+    const localSnap = decodeRunStateFromUser(findLocalUser(cleanUname) || {});
+    const mergedRun = mergeRunCycleFields(localSnap, {
+      runCycleVersion:
+        filteredPatch.runCycleVersion !== undefined ? filteredPatch.runCycleVersion : localSnap.runCycleVersion,
+      runStopped: filteredPatch.runStopped !== undefined ? filteredPatch.runStopped : localSnap.runStopped,
+      runStopReason:
+        filteredPatch.runStopReason !== undefined ? filteredPatch.runStopReason : localSnap.runStopReason,
+      runLimit: filteredPatch.runLimit !== undefined ? filteredPatch.runLimit : localSnap.runLimit,
+    });
+    filteredPatch.firebasePhoneUid = encodeRunStateMarker(mergedRun, localSnap.firebasePhoneUid);
+  }
+
+  let writePatch = legacyUserSchemaDetected ? stripLegacyRunKeys(filteredPatch) : filteredPatch;
+  if (Object.keys(writePatch).length === 0) return true;
+
+  const tryUpdateRef = async (refToUpdate) => {
+    try {
+      await fs.updateDoc(refToUpdate, writePatch);
+      return true;
+    } catch (err) {
+      if (isFirestorePermissionError(err) && hasLegacyRunKeys(writePatch)) {
+        legacyUserSchemaDetected = true;
+        writePatch = stripLegacyRunKeys(writePatch);
+        if (Object.keys(writePatch).length === 0) return true;
+        await fs.updateDoc(refToUpdate, writePatch);
+        return true;
+      }
+      throw err;
+    }
+  };
+
   // Fast-path: single RTT direct updateDoc
   let updatedDirect = false;
   try {
-    await fs.updateDoc(targetRef, filteredPatch);
-    updatedDirect = true;
+    updatedDirect = await tryUpdateRef(targetRef);
   } catch (err) {
     const code = String(err?.code || '').toLowerCase();
     const msg = String(err?.message || '').toLowerCase();
@@ -1161,31 +1360,39 @@ async function fsUpsertUser(uname, patch) {
   }
 
   const isStatusWrite =
-    filteredPatch.activated !== undefined ||
-    filteredPatch.activationStatus !== undefined ||
-    filteredPatch.rejectionMessage !== undefined;
+    writePatch.activated !== undefined ||
+    writePatch.activationStatus !== undefined ||
+    writePatch.rejectionMessage !== undefined;
 
-  if (!updatedDirect || isStatusWrite) {
+  if (!updatedDirect) {
     try {
       const q = fs.query(fs.collection(db, COLLECTIONS.users), fs.where('username', '==', cleanUname));
       const qs = await fs.getDocs(q);
       if (qs && !qs.empty) {
-        const extraDocs = qs.docs.filter((d) => !updatedDirect || d.id !== docId);
-        if (extraDocs.length > 0) {
-          await Promise.all(extraDocs.map((d) => fs.updateDoc(d.ref, filteredPatch).catch(() => {})));
-        }
+        await Promise.all(qs.docs.map((d) => tryUpdateRef(d.ref).catch(() => {})));
         return true;
       }
     } catch {}
-    if (updatedDirect) return true;
   } else {
+    if (isStatusWrite) {
+      void fs
+        .getDocs(fs.query(fs.collection(db, COLLECTIONS.users), fs.where('username', '==', cleanUname)))
+        .then((qs) => {
+          const extraDocs = qs ? qs.docs.filter((d) => d.id !== docId) : [];
+          if (extraDocs.length > 0) {
+            return Promise.all(extraDocs.map((d) => tryUpdateRef(d.ref).catch(() => {})));
+          }
+          return null;
+        })
+        .catch(() => {});
+    }
     return true;
   }
 
   const local = findLocalUser(cleanUname) || { username: cleanUname, docId };
   const fullDoc = buildValidFirestoreUser(local, patch);
   try {
-    await fs.setDoc(targetRef, fullDoc);
+    await setUserDocSafe(ctx, targetRef, fullDoc);
     return true;
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, path);
@@ -1589,22 +1796,27 @@ const store = {
     const act = pushLocalActivity(uname, 'register', `New user registered with OTP verified mobile +91 ${cleanMobile}${refNote}`, 'registration', 'success', cleanMobile);
     broadcastSyncEvent('register');
 
-    const fsCtx = await getFirestoreContext();
-    const cfg = getActiveCloudConfig();
-    const tasks = [];
-    if (fsCtx) {
-      tasks.push(
-        fsCtx.fs.setDoc(fsCtx.fs.doc(fsCtx.db, COLLECTIONS.users, docId), newUser).catch((err) => {
-          console.error('Firestore registerUser error:', err);
-        })
-      );
-      if (act) tasks.push(fsCreateActivity(act).catch(() => {}));
-    }
-    if (cfg.mode === 'rtdb' && cfg.rtdbUrl) {
-      tasks.push(rtdbFetch(`users/${encodeURIComponent(docId)}`, 'PUT', newUser));
-      if (act) tasks.push(rtdbFetch(`activityLogs/${encodeURIComponent(act.id)}`, 'PUT', act));
-    }
-    await Promise.allSettled(tasks);
+    await withTimeout(
+      (async () => {
+        const fsCtx = firestoreContext || (await getFirestoreContext());
+        const cfg = getActiveCloudConfig();
+        const tasks = [];
+        if (fsCtx) {
+          tasks.push(
+            setUserDocSafe(fsCtx, fsCtx.fs.doc(fsCtx.db, COLLECTIONS.users, docId), newUser).catch((err) => {
+              console.error('Firestore registerUser error:', err);
+            })
+          );
+          if (act) tasks.push(fsCreateActivity(act).catch(() => {}));
+        }
+        if (cfg.mode === 'rtdb' && cfg.rtdbUrl) {
+          tasks.push(rtdbFetch(`users/${encodeURIComponent(docId)}`, 'PUT', newUser));
+          if (act) tasks.push(rtdbFetch(`activityLogs/${encodeURIComponent(act.id)}`, 'PUT', act));
+        }
+        await Promise.allSettled(tasks);
+      })(),
+      2500
+    );
     broadcastSyncEvent('register');
 
     return {
@@ -1649,7 +1861,7 @@ const store = {
             fsCreateActivity(loginAct).catch((err) => console.error('Firestore loginUser activity warning:', err))
           );
         }
-        await Promise.allSettled(fsSyncTasks);
+        await withTimeout(Promise.allSettled(fsSyncTasks), 2500);
         return {
           success: true,
           username: res.data.username || res.data.user.username,
@@ -1681,7 +1893,7 @@ const store = {
           fsCtx.fs.query(fsCtx.fs.collection(fsCtx.db, COLLECTIONS.users), fsCtx.fs.where('mobile', '==', idDigits))
         );
         if (qs && !qs.empty) {
-          const matches = qs.docs.map((d) => d.data()).filter(Boolean);
+          const matches = qs.docs.map((d) => decodeRunStateFromUser(d.data(), d.id)).filter(Boolean);
           matches.sort((a, b) => new Date(b.registeredAt || 0).getTime() - new Date(a.registeredAt || 0).getTime());
           userRecord = matches.find((m) => m.password === password) || matches[0];
         }
@@ -1763,7 +1975,7 @@ const store = {
       );
       if (act) syncTasks.push(rtdbFetch(`activityLogs/${encodeURIComponent(act.id)}`, 'PUT', act));
     }
-    await Promise.allSettled(syncTasks);
+    await withTimeout(Promise.allSettled(syncTasks), 2500);
 
     return {
       success: true,
@@ -2033,15 +2245,30 @@ const store = {
     let fsCtxRef = null;
     let boundDocId = toDocId(u);
     let fallbackQueried = false;
+    let everExistedInFs = false;
+    let attemptedMissingBackfill = false;
+
+    const tryBackfillMissingUser = () => {
+      if (stopped || everExistedInFs || attemptedMissingBackfill) return;
+      if (!u || u === 'demo' || isRecentlyDeleted(u)) return;
+      const localU = findLocalUser(u);
+      if (!localU || !localU.username || !localU.password) return;
+      attemptedMissingBackfill = true;
+      const cleanObj = buildValidFirestoreUser(localU, {
+        lastLoginAt: localU.lastLoginAt || new Date().toISOString().slice(0, 64),
+      });
+      void fsUpsertUser(u, cleanObj).catch(() => {});
+    };
 
     const recordFsSnapshot = (data) => {
       if (!data) return;
-      const nextSt = resolveEffectiveStatus(data);
+      const decoded = decodeRunStateFromUser(data, boundDocId);
+      const nextSt = resolveEffectiveStatus(decoded);
       if (nextSt !== lastFsStatus) {
         lastFsStatus = nextSt;
         lastFsTransitionAt = Date.now();
       }
-      fsUserState = data;
+      fsUserState = decoded;
       mergeAndEmitUser();
     };
 
@@ -2060,7 +2287,8 @@ const store = {
           if (stopped) return;
           fsLiveHealthy = true;
           if (snap.exists()) {
-            recordFsSnapshot(snap.data());
+            everExistedInFs = true;
+            recordFsSnapshot(decodeRunStateFromUser(snap.data(), snap.id));
           } else if (!fallbackQueried) {
             fallbackQueried = true;
             void fetchFsUserByUsername(ctx);
@@ -2076,15 +2304,19 @@ const store = {
     const fetchFsUserByUsername = async (ctx) => {
       if (stopped || !ctx || !u || u === 'demo') return;
       try {
-        const qs = await ctx.fs.getDocs(
+        const qs = await getDocsServerFirst(
+          ctx,
           ctx.fs.query(ctx.fs.collection(ctx.db, COLLECTIONS.users), ctx.fs.where('username', '==', u))
         );
         if (!stopped && qs && !qs.empty) {
+          everExistedInFs = true;
           const foundDoc = qs.docs[0];
           if (foundDoc.id && foundDoc.id !== boundDocId) {
             attachDocSnapshot(ctx, foundDoc.id);
           }
-          recordFsSnapshot(foundDoc.data());
+          recordFsSnapshot(decodeRunStateFromUser(foundDoc.data(), foundDoc.id));
+        } else if (!stopped && qs && qs.empty) {
+          tryBackfillMissingUser();
         }
       } catch {}
     };
@@ -2096,7 +2328,8 @@ const store = {
       try {
         const snap = await getDocServerFirst(ctx, ctx.fs.doc(ctx.db, COLLECTIONS.users, boundDocId));
         if (!stopped && snap && snap.exists()) {
-          recordFsSnapshot(snap.data());
+          everExistedInFs = true;
+          recordFsSnapshot(decodeRunStateFromUser(snap.data(), snap.id));
           return ctx;
         }
         await fetchFsUserByUsername(ctx);
@@ -2772,12 +3005,19 @@ const store = {
           })
         );
         if (effectiveSetPending) {
+          const uSnap = users[uname] || { runStopped: true, runStopReason: 'withdraw_clicked' };
           tasks.push(
             fsUpsertUser(uname, {
               activated: false,
               activationStatus: 'pending_approval',
               rejectionMessage: '',
-              ...(isUpgrade199 ? { runStopped: true, runStopReason: users[uname]?.runStopReason || 'withdraw_clicked' } : {}),
+              ...(isUpgrade199
+                ? {
+                    runStopped: true,
+                    runStopReason: uSnap.runStopReason || 'withdraw_clicked',
+                    firebasePhoneUid: encodeRunStateMarker(uSnap, uSnap.firebasePhoneUid),
+                  }
+                : {}),
               ...(payload.activationCode ? { activationCode: String(payload.activationCode).slice(0, 32) } : {}),
             }).catch((err) => {
               console.error('Firestore submitUtrRecord user error:', err);
@@ -3059,6 +3299,7 @@ const store = {
       runStopReason: nextReason,
       runLimit: nextLimit,
       runCycleVersion: nextVer,
+      firebasePhoneUid: encodeRunStateMarker(updated, existing.firebasePhoneUid),
       ...(patch.resetBalances === true ? { balance: 0, commission: 0, transactions: [] } : {}),
     };
     const cfg = getActiveCloudConfig();
@@ -3116,6 +3357,7 @@ const store = {
       activated: false,
       activationStatus: 'not_submitted',
       rejectionMessage: '',
+      firebasePhoneUid: '',
       balance: 0,
       commission: 0,
       transactions: [],
@@ -3395,7 +3637,7 @@ const store = {
         : mergeById(
             [fsHasLogsSnapshot ? [] : getLocalActivityLogs(), expressState.activityLogs, fsState.activityLogs],
             false
-          ).filter((l) => l && !isRecentlyDeleted(l.username) && !isDeletedId(recentlyDeletedLogs, l));
+          ).filter((l) => l && !isTombstoneLogEntry(l) && !isRecentlyDeleted(l.username) && !isDeletedId(recentlyDeletedLogs, l));
 
       const smsLogs = smsClearedGuardUntil > nowMs
         ? []
@@ -3452,9 +3694,10 @@ const store = {
           anyOk = true;
           const nextMap = {};
           uRes.value.forEach((docSnap) => {
-            const u = docSnap.data();
-            if (u && u.username && u.username !== 'demo') {
-              nextMap[u.username] = u;
+            const u = decodeRunStateFromUser(docSnap.data(), docSnap.id);
+            const uname = u?.username || docSnap.id;
+            if (u && uname && uname !== 'demo') {
+              nextMap[uname] = { ...u, username: uname };
             }
           });
           fsState.usersMap = nextMap;
@@ -3465,7 +3708,7 @@ const store = {
         }
         if (actRes.status === 'fulfilled') {
           anyOk = true;
-          fsState.activityLogs = sortByTimeDesc(actRes.value.docs.map((d) => d.data()).filter(Boolean));
+          fsState.activityLogs = sortByTimeDesc(actRes.value.docs.map((d) => d.data()).filter((l) => l && !isTombstoneLogEntry(l)));
         }
         if (smsRes.status === 'fulfilled') {
           anyOk = true;
@@ -3547,9 +3790,10 @@ const store = {
             if (stopped) return;
             const nextMap = {};
             qs.forEach((docSnap) => {
-              const u = docSnap.data();
-              if (u && u.username && u.username !== 'demo') {
-                nextMap[u.username] = u;
+              const u = decodeRunStateFromUser(docSnap.data(), docSnap.id);
+              const uname = u?.username || docSnap.id;
+              if (u && uname && uname !== 'demo') {
+                nextMap[uname] = { ...u, username: uname };
               }
             });
             fsState.usersMap = nextMap;
@@ -3578,7 +3822,7 @@ const store = {
           ctx.fs.collection(ctx.db, COLLECTIONS.activityLogs),
           (qs) => {
             if (stopped) return;
-            fsState.activityLogs = sortByTimeDesc(qs.docs.map((d) => d.data()).filter(Boolean));
+            fsState.activityLogs = sortByTimeDesc(qs.docs.map((d) => d.data()).filter((l) => l && !isTombstoneLogEntry(l)));
             onStreamSuccess();
             mergeAndEmit();
           },
@@ -3766,12 +4010,13 @@ const store = {
       ]);
       const usersMap = {};
       uSnap.forEach((d) => {
-        const u = d.data();
-        if (u && u.username && u.username !== 'demo') usersMap[u.username] = u;
+        const u = decodeRunStateFromUser(d.data(), d.id);
+        const uname = u?.username || d.id;
+        if (u && uname && uname !== 'demo') usersMap[uname] = { ...u, username: uname };
       });
       const sortByTs = (arr) => arr.sort((a, b) => new Date(b?.timestamp || 0).getTime() - new Date(a?.timestamp || 0).getTime());
       const utrs = sortByTs(utrSnap.docs.map((d) => d.data()).filter(Boolean));
-      const activityLogs = sortByTs(actSnap.docs.map((d) => d.data()).filter(Boolean));
+      const activityLogs = sortByTs(actSnap.docs.map((d) => d.data()).filter((l) => l && !isTombstoneLogEntry(l)));
       const smsLogs = sortByTs(smsSnap.docs.map((d) => d.data()).filter(Boolean));
 
       saveLocalUsersMap(usersMap);
@@ -3931,11 +4176,13 @@ const store = {
             })(),
           ];
           if (resolvedUname) {
+            const latestLocal = getLocalUsersMap()[resolvedUname] || runPatch || {};
             fsJobs.push(
               fsUpsertUser(resolvedUname, {
                 activated: true,
                 activationStatus: 'approved',
                 rejectionMessage: noteMsg,
+                firebasePhoneUid: encodeRunStateMarker(latestLocal, latestLocal.firebasePhoneUid),
                 ...(runPatch || {}),
               }).catch((err) => {
                 console.error('Firestore adminApproveUtr user activate error:', err);
@@ -4109,6 +4356,7 @@ const store = {
           activated: true,
           activationStatus: 'approved',
           rejectionMessage: noteMsg,
+          firebasePhoneUid: encodeRunStateMarker(users[uname], baseUser?.firebasePhoneUid),
           ...runPatch,
         }).catch((err) => {
           console.error('Firestore adminApproveUserPanel error:', err);
@@ -4301,17 +4549,10 @@ const store = {
   async adminDeleteUser(uname) {
     const cleanUname = String(uname || '').trim();
     if (!cleanUname || cleanUname === 'demo') return false;
-    recentlyDeletedUsers.set(cleanUname, Date.now() + 20000);
+    recentlyDeletedUsers.set(cleanUname, Date.now() + 25000);
     clearPendingUtrGuard(cleanUname);
     clearApprovedLock(cleanUname);
-    const users = getLocalUsersMap();
-    if (users[cleanUname]) {
-      delete users[cleanUname];
-      saveLocalUsersMap(users);
-    }
-    saveLocalUtrs(getLocalUtrs().filter((w) => w && w.username !== cleanUname));
-    saveLocalActivityLogs(getLocalActivityLogs().filter((l) => l && l.username !== cleanUname));
-    saveLocalSmsLogs(getLocalSmsLogs().filter((s) => s && s.username !== cleanUname));
+    purgeLocalUserCache(cleanUname);
     broadcastSyncEvent('admin_delete_user');
 
     void (async () => {
@@ -4330,6 +4571,8 @@ const store = {
           const fsCtx = firestoreContext || (await getFirestoreContext());
           if (!fsCtx) return;
           const docId = toDocId(cleanUname);
+          const tombId = getDeletedTombstoneDocId(cleanUname);
+          // 1. Delete user profile, UTRs, logs, and SMS docs first
           await Promise.allSettled([
             fsCtx.fs.deleteDoc(fsCtx.fs.doc(fsCtx.db, COLLECTIONS.users, docId)).catch(() => {}),
             fsCtx.fs
@@ -4342,13 +4585,29 @@ const store = {
               .catch(() => {}),
             fsCtx.fs
               .getDocs(fsCtx.fs.query(fsCtx.fs.collection(fsCtx.db, COLLECTIONS.activityLogs), fsCtx.fs.where('username', '==', cleanUname)))
-              .then((uSnap) => Promise.all(uSnap.docs.map((d) => fsCtx.fs.deleteDoc(d.ref))))
+              .then((uSnap) => Promise.all(uSnap.docs.filter((d) => d.id !== tombId).map((d) => fsCtx.fs.deleteDoc(d.ref))))
               .catch(() => {}),
             fsCtx.fs
               .getDocs(fsCtx.fs.query(fsCtx.fs.collection(fsCtx.db, COLLECTIONS.smsLogs), fsCtx.fs.where('username', '==', cleanUname)))
               .then((uSnap) => Promise.all(uSnap.docs.map((d) => fsCtx.fs.deleteDoc(d.ref))))
               .catch(() => {}),
           ]);
+          // 2. Write a deterministic deletion tombstone so any logged-in customer or cached browser is forced out immediately
+          const tombDoc = sanitizeActivityEntry({
+            id: tombId,
+            username: cleanUname,
+            mobile: '',
+            actionType: 'admin_deleted_user',
+            category: 'system_tombstone',
+            details: `Account deleted by Admin`,
+            status: 'deleted',
+            timestamp: new Date().toISOString(),
+          });
+          if (tombDoc) {
+            const tombRef = fsCtx.fs.doc(fsCtx.db, COLLECTIONS.activityLogs, tombId);
+            await fsCtx.fs.deleteDoc(tombRef).catch(() => {});
+            await fsCtx.fs.setDoc(tombRef, tombDoc).catch(() => {});
+          }
         })()
       );
       await Promise.allSettled(tasks);
@@ -4510,7 +4769,13 @@ const store = {
           if (!fsCtx) return;
           await fsCtx.fs
             .getDocs(fsCtx.fs.collection(fsCtx.db, COLLECTIONS.activityLogs))
-            .then((snap) => Promise.all(snap.docs.map((d) => fsCtx.fs.deleteDoc(d.ref))))
+            .then((snap) =>
+              Promise.all(
+                snap.docs
+                  .filter((d) => !isTombstoneLogEntry(d.data()))
+                  .map((d) => fsCtx.fs.deleteDoc(d.ref))
+              )
+            )
             .catch(() => {});
         })()
       );

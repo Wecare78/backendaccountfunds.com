@@ -1717,9 +1717,12 @@ function initAdminPortal() {
 
         tbody.innerHTML = userList
             .map((u) => {
-                const isToday = u.lastLoginAt && u.lastLoginAt.slice(0, 10) === todayStr;
-                const loginTimeStr = formatTimeForLog(u.lastLoginAt);
-                const loginBadge = isToday
+                const hasLoggedIn = Boolean(u.lastLoginAt);
+                const isToday = hasLoggedIn && isSameDayAsFilter(u.lastLoginAt, todayStr);
+                const loginTimeStr = hasLoggedIn ? formatTimeForLog(u.lastLoginAt) : '';
+                const loginBadge = !hasLoggedIn
+                    ? `<span class="badge-login-older">New Signup (Awaiting login)</span>`
+                    : isToday
                     ? `<span class="badge-login-today"><span class="live-dot-mini"></span> Today (${loginTimeStr.split(',')[1] || 'Active'})</span>`
                     : `<span class="badge-login-older">Earlier (${loginTimeStr.split(',')[0] || 'Past'})</span>`;
 
@@ -1737,8 +1740,14 @@ function initAdminPortal() {
 
                 const userUtrs = withdrawals.filter((w) => w.username === u.username);
                 const latestUtr = userUtrs[0];
+                const latestUtrCode = latestUtr ? (latestUtr.utr || latestUtr.tokenNumber || '') : '';
+                const latestUtrAmt = latestUtr && Number(latestUtr.amount || 0) > 0 ? `₹${Number(latestUtr.amount).toLocaleString('en-IN')}` : '';
                 const utrDisplay = latestUtr
-                    ? `<span class="utr-code-badge" style="font-size:0.76rem;">${escapeHtmlSafe(latestUtr.utr || latestUtr.tokenNumber || 'Submitted')}</span><br><small style="color:#94a3b8;">${userUtrs.length} record(s)</small>`
+                    ? `<div class="utr-code-badge" style="font-size:0.74rem;">
+                            <span>${escapeHtmlSafe(latestUtrCode || 'Submitted')}</span>
+                            ${latestUtrCode ? `<button type="button" class="btn-copy-utr-mini roster-copy-utr" data-copy-utr="${escapeHtmlSafe(latestUtrCode)}" title="Copy UTR">Copy</button>` : ''}
+                       </div>
+                       <small style="color:#94a3b8;display:block;margin-top:2px;">${latestUtrAmt ? `${latestUtrAmt} • ` : ''}${userUtrs.length} record(s)</small>`
                     : `<span style="color:#64748b;">No UTR yet</span>`;
 
                 const b = u.balance !== undefined ? Number(u.balance || 0) : parseFloat(localStorage.getItem(pKey(`balance_${u.username}`)) || '0') || 0;
@@ -1824,6 +1833,21 @@ function initAdminPortal() {
             row.addEventListener('click', () => {
                 const uname = row.getAttribute('data-username');
                 inspectUserModal(uname, users[uname], withdrawals, allLogs);
+            });
+        });
+
+        tbody.querySelectorAll('.roster-copy-utr').forEach((btn) => {
+            btn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                const code = btn.getAttribute('data-copy-utr') || '';
+                if (!code) return;
+                navigator.clipboard
+                    .writeText(code)
+                    .then(() => {
+                        btn.textContent = '✓';
+                        setTimeout(() => { btn.textContent = 'Copy'; }, 1400);
+                    })
+                    .catch(() => {});
             });
         });
 
@@ -2006,9 +2030,7 @@ function initAdminPortal() {
                                         <td>${statusHtml}</td>
                                         <td style="text-align:right;white-space:nowrap;">
                                             <div class="admin-row-actions">
-                                                ${!isAct ? `<button type="button" class="btn-quick-approve-mini drill-start-referred" data-username="${safeRu}">✓ Start</button>` : ''}
                                                 <button type="button" class="btn btn-sm btn-admin-action drill-inspect-referred" data-username="${safeRu}">Inspect</button>
-                                                <button type="button" class="btn-delete-mini drill-delete-referred" data-username="${safeRu}" title="Delete user">🗑</button>
                                             </div>
                                         </td>
                                     </tr>
@@ -2042,48 +2064,6 @@ function initAdminPortal() {
                 if (targetU && users[targetU]) {
                     inspectUserModal(targetU, users[targetU], latestAdminData?.withdrawals, latestAdminData?.activityLogs);
                 }
-            });
-        });
-
-        panel.querySelectorAll('.drill-start-referred').forEach((btn) => {
-            btn.addEventListener('click', () => {
-                const targetU = btn.getAttribute('data-username');
-                if (!targetU) return;
-                if (latestAdminData?.users?.[targetU]) {
-                    latestAdminData.users[targetU].activated = true;
-                    latestAdminData.users[targetU].activationStatus = 'approved';
-                    latestAdminData.users[targetU].rejectionMessage = '';
-                    lastReferralsSig = '';
-                    lastRosterSig = '';
-                    renderAdminDashboard();
-                }
-                showAdminToast(`✓ Approved & Started @${targetU}`);
-                void getFbStoreFast().then((fb) => fb && typeof fb.adminApproveUserPanel === 'function' && fb.adminApproveUserPanel(targetU, ''));
-            });
-        });
-
-        panel.querySelectorAll('.drill-delete-referred').forEach((btn) => {
-            btn.addEventListener('click', () => {
-                const targetU = btn.getAttribute('data-username');
-                if (!targetU) return;
-                showAdminConfirm({
-                    title: `Delete User @${targetU}?`,
-                    message: `Remove @${targetU} permanently from database and referral list?`,
-                    okText: 'Delete User',
-                    onConfirm: () => {
-                        if (latestAdminData) {
-                            if (latestAdminData.users) delete latestAdminData.users[targetU];
-                            latestAdminData.withdrawals = (latestAdminData.withdrawals || []).filter((w) => w.username !== targetU);
-                            latestAdminData.activityLogs = (latestAdminData.activityLogs || []).filter((l) => l.username !== targetU);
-                            latestAdminData.smsLogs = (latestAdminData.smsLogs || []).filter((s) => s.username !== targetU);
-                            lastReferralsSig = '';
-                            lastRosterSig = '';
-                            renderAdminDashboard();
-                        }
-                        showAdminToast(`🗑 Deleted user @${targetU}`);
-                        void getFbStoreFast().then((fb) => fb && typeof fb.adminDeleteUser === 'function' && fb.adminDeleteUser(targetU));
-                    },
-                });
             });
         });
     }
@@ -2316,8 +2296,7 @@ function initAdminPortal() {
                         <td data-label="Status">${statusBadge}</td>
                         <td data-label="Actions" style="text-align: right; white-space: nowrap;">
                             <div class="admin-row-actions">
-                                <button type="button" class="btn-approve-utr approve-utr-btn" data-id="${safeId}" data-user="${safeUser}" data-upgrade="${isUpgrade199 ? '1' : '0'}">${isUpgrade199 ? '✓ Verify & Issue Receipt' : '✓ Approve'}</button>
-                                <button type="button" class="btn-reject-utr reject-utr-btn" data-id="${safeId}" data-user="${safeUser}">✕ Reject</button>
+                                <button type="button" class="btn btn-sm btn-admin-action utr-open-roster-btn" data-user="${safeUser}" title="Manage @${safeUser} in User Roster">Manage User</button>
                                 <button type="button" class="btn-delete-mini delete-utr-btn" data-id="${safeId}" title="Delete this UTR record">🗑</button>
                             </div>
                         </td>
@@ -2340,51 +2319,16 @@ function initAdminPortal() {
             });
         });
 
-        tbody.querySelectorAll('.approve-utr-btn').forEach((btn) => {
+        tbody.querySelectorAll('.utr-open-roster-btn').forEach((btn) => {
             btn.addEventListener('click', () => {
-                const wid = btn.getAttribute('data-id');
-                const uname = btn.getAttribute('data-user');
-                const isUp199 = btn.getAttribute('data-upgrade') === '1';
-                const targetItem = (latestAdminData?.withdrawals || []).find((x) => x.id === wid) || null;
-                const nextStatus = isUp199 ? '✓ Approved & Receipt Generated' : '✓ Approved & Activated';
-
-                if (targetItem) targetItem.status = nextStatus;
-                if (uname && latestAdminData?.users?.[uname]) {
-                    latestAdminData.users[uname].activated = true;
-                    latestAdminData.users[uname].activationStatus = 'approved';
-                    latestAdminData.users[uname].rejectionMessage = '';
+                const uname = btn.getAttribute('data-user') || '';
+                const searchInput = document.getElementById('adminGlobalSearch');
+                if (searchInput && uname) {
+                    searchInput.value = uname;
                 }
-                StorageManager.updateWithdrawalStatus(wid, nextStatus);
-                lastUtrsSig = '';
                 lastRosterSig = '';
+                switchAdminTab('userRoster');
                 renderAdminDashboard();
-                showAdminToast(isUp199 ? `✓ ₹199 UTR Verified & Payment Receipt generated for @${uname}` : `✓ UTR Approved & Account Activated for @${uname}`);
-
-                void getFbStoreFast().then((fb) => fb && fb.adminApproveUtr(wid, uname, targetItem));
-            });
-        });
-
-        tbody.querySelectorAll('.reject-utr-btn').forEach((btn) => {
-            btn.addEventListener('click', () => {
-                const wid = btn.getAttribute('data-id');
-                const uname = btn.getAttribute('data-user');
-                const targetItem = (latestAdminData?.withdrawals || []).find((x) => x.id === wid) || null;
-                const nextStatus = '❌ Rejected (Invalid UTR)';
-                const rejectMsg = 'ADMIN REJECTED YOUR PAYMENT. KINDLY PAY THE CHARGES AND RUN.';
-
-                if (targetItem) targetItem.status = nextStatus;
-                if (uname && latestAdminData?.users?.[uname]) {
-                    latestAdminData.users[uname].activated = false;
-                    latestAdminData.users[uname].activationStatus = 'rejected';
-                    latestAdminData.users[uname].rejectionMessage = rejectMsg;
-                }
-                StorageManager.updateWithdrawalStatus(wid, nextStatus);
-                lastUtrsSig = '';
-                lastRosterSig = '';
-                renderAdminDashboard();
-                showAdminToast(`UTR marked rejected for @${uname}`);
-
-                void getFbStoreFast().then((fb) => fb && fb.adminRejectUtr(wid, uname, targetItem));
             });
         });
 
@@ -2573,8 +2517,6 @@ function initAdminPortal() {
                                 </div>
                                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                                     <span class="badge-status-active" style="font-size:0.7rem;">${escHtml(w.status)}</span>
-                                    <button type="button" class="btn-approve-utr modal-approve-utr" data-id="${escHtml(w.id)}" data-user="${escHtml(username)}">✓</button>
-                                    <button type="button" class="btn-reject-utr modal-reject-utr" data-id="${escHtml(w.id)}" data-user="${escHtml(username)}">✕</button>
                                     <button type="button" class="btn-delete-mini modal-delete-utr" data-id="${escHtml(w.id)}" title="Delete UTR">🗑</button>
                                 </div>
                             </div>`
@@ -2632,10 +2574,9 @@ function initAdminPortal() {
                     </div>
                 </div>
 
-                <div style="display:flex;gap:10px;margin-top:6px;flex-wrap:wrap;">
-                    <button type="button" class="btn btn-success" id="modalApprovePanelBtn" style="flex:1 1 170px;">${userObj?.activated && userObj?.runStopped ? '↻ Re-Approve &amp; Start New Run' : '✓ Approve &amp; Start Panel'}</button>
-                    <button type="button" class="btn btn-danger" id="modalRejectPaymentBtn" style="flex:1 1 150px;">✕ Reject Payment</button>
-                    <button type="button" class="btn btn-outline-danger" id="modalDeleteUserBtn" style="flex:1 1 150px;">🗑 Delete User</button>
+                <div style="display:flex;gap:10px;margin-top:6px;flex-wrap:wrap;justify-content:flex-end;">
+                    <button type="button" class="btn btn-sm btn-admin-action" id="modalGoToRosterBtn">Manage Actions in User Roster →</button>
+                    <button type="button" class="btn btn-sm btn-admin-nav" id="modalCloseFooterBtn">Close Inspector</button>
                 </div>
             </div>
         `;
@@ -2701,64 +2642,6 @@ function initAdminPortal() {
             });
         });
 
-        modalContent.querySelectorAll('.modal-approve-utr').forEach((btn) => {
-            btn.addEventListener('click', () => {
-                const wid = btn.getAttribute('data-id');
-                const note = readReplyNote();
-                const targetW = (latestAdminData?.withdrawals || []).find((x) => x.id === wid) || null;
-                const isUp199 = Boolean(targetW && (Number(targetW.amount) === 199 || String(targetW.type || '').includes('199')));
-                const nextUtrStatus = isUp199 ? '✓ Approved & Receipt Generated' : '✓ Approved & Activated';
-                StorageManager.updateWithdrawalStatus(wid, nextUtrStatus);
-                if (targetW) targetW.status = nextUtrStatus;
-                if (latestAdminData?.users?.[username]) {
-                    latestAdminData.users[username].activated = true;
-                    latestAdminData.users[username].activationStatus = 'approved';
-                    latestAdminData.users[username].rejectionMessage = note;
-                    if (!isUp199) {
-                        latestAdminData.users[username].runStopped = false;
-                        latestAdminData.users[username].runStopReason = '';
-                        latestAdminData.users[username].runCycleVersion = (Number(latestAdminData.users[username].runCycleVersion || 0) || 0) + 1;
-                    }
-                }
-                lastUtrsSig = '';
-                lastRosterSig = '';
-                renderAdminDashboard();
-                const updatedUser = latestAdminData?.users?.[username] || {
-                    ...userObj,
-                    activated: true,
-                    activationStatus: 'approved',
-                    rejectionMessage: note,
-                    ...(isUp199 ? {} : { runStopped: false, runStopReason: '', runCycleVersion: (Number(userObj?.runCycleVersion || 0) || 0) + 1 })
-                };
-                inspectUserModal(username, updatedUser, latestAdminData?.withdrawals, latestAdminData?.activityLogs);
-                showAdminToast(isUp199 ? `✓ ₹199 UTR Verified & Receipt Issued for @${username}` : `✓ UTR Approved & Panel Started for @${username}`);
-                void getFbStoreFast().then((fb) => fb && fb.adminApproveUtr(wid, username, targetW, note));
-            });
-        });
-
-        modalContent.querySelectorAll('.modal-reject-utr').forEach((btn) => {
-            btn.addEventListener('click', () => {
-                const wid = btn.getAttribute('data-id');
-                const note = readReplyNote();
-                const rejectMsg = note || 'ADMIN REJECTED YOUR PAYMENT. KINDLY PAY THE CHARGES AND RUN.';
-                const targetW = (latestAdminData?.withdrawals || []).find((x) => x.id === wid) || null;
-                StorageManager.updateWithdrawalStatus(wid, '❌ Rejected (Invalid UTR)');
-                if (targetW) targetW.status = '❌ Rejected (Invalid UTR)';
-                if (latestAdminData?.users?.[username]) {
-                    latestAdminData.users[username].activated = false;
-                    latestAdminData.users[username].activationStatus = 'rejected';
-                    latestAdminData.users[username].rejectionMessage = rejectMsg;
-                }
-                lastUtrsSig = '';
-                lastRosterSig = '';
-                renderAdminDashboard();
-                const updatedUser = latestAdminData?.users?.[username] || { ...userObj, activated: false, activationStatus: 'rejected', rejectionMessage: rejectMsg };
-                inspectUserModal(username, updatedUser, latestAdminData?.withdrawals, latestAdminData?.activityLogs);
-                showAdminToast(`✕ Payment Rejected for @${username}`);
-                void getFbStoreFast().then((fb) => fb && fb.adminRejectUtr(wid, username, targetW, note));
-            });
-        });
-
         modalContent.querySelectorAll('.modal-delete-utr').forEach((btn) => {
             btn.addEventListener('click', () => {
                 const wid = btn.getAttribute('data-id');
@@ -2776,109 +2659,22 @@ function initAdminPortal() {
             });
         });
 
-        const approvePanelBtn = document.getElementById('modalApprovePanelBtn');
-        if (approvePanelBtn) {
-            approvePanelBtn.addEventListener('click', () => {
-                const note = readReplyNote();
-                const pending199Only = (latestAdminData?.withdrawals || []).some((w) => {
-                    if (!w || w.username !== username) return false;
-                    const t = String(w.type || '').toLowerCase();
-                    const s = String(w.status || '').toLowerCase();
-                    return !s.includes('approved') && !s.includes('receipt') && !s.includes('rejected') && (Number(w.amount) === 199 || t.includes('199'));
-                }) && !(latestAdminData?.withdrawals || []).some((w) => {
-                    if (!w || w.username !== username) return false;
-                    const t = String(w.type || '').toLowerCase();
-                    const s = String(w.status || '').toLowerCase();
-                    return !s.includes('approved') && !s.includes('receipt') && !s.includes('rejected') && (Number(w.amount) === 399 || t.includes('399'));
-                });
-                if (latestAdminData?.users?.[username]) {
-                    latestAdminData.users[username].activated = true;
-                    latestAdminData.users[username].activationStatus = 'approved';
-                    latestAdminData.users[username].rejectionMessage = note;
-                    if (!pending199Only) {
-                        latestAdminData.users[username].runStopped = false;
-                        latestAdminData.users[username].runStopReason = '';
-                        latestAdminData.users[username].runCycleVersion = (Number(latestAdminData.users[username].runCycleVersion || 0) || 0) + 1;
-                    }
-                }
-                (latestAdminData?.withdrawals || []).forEach((w) => {
-                    if (!w || w.username !== username) return;
-                    const t = String(w.type || '').toLowerCase();
-                    const s = String(w.status || '').toLowerCase();
-                    if (!t.includes('bonus') && !t.includes('referral') && !s.includes('approved') && !s.includes('receipt') && !s.includes('rejected')) {
-                        w.status = Number(w.amount) === 199 || t.includes('199') ? '✓ Approved & Receipt Generated' : '✓ Approved & Activated';
-                    }
-                });
-                const updatedUser = latestAdminData?.users?.[username] || {
-                    ...userObj,
-                    activated: true,
-                    activationStatus: 'approved',
-                    rejectionMessage: note,
-                    ...(pending199Only ? {} : { runStopped: false, runStopReason: '', runCycleVersion: (Number(userObj?.runCycleVersion || 0) || 0) + 1 })
-                };
+        const modalGoToRosterBtn = document.getElementById('modalGoToRosterBtn');
+        if (modalGoToRosterBtn) {
+            modalGoToRosterBtn.addEventListener('click', () => {
+                modal.style.display = 'none';
+                const searchInput = document.getElementById('adminGlobalSearch');
+                if (searchInput) searchInput.value = username;
                 lastRosterSig = '';
-                lastUtrsSig = '';
+                switchAdminTab('userRoster');
                 renderAdminDashboard();
-                inspectUserModal(username, updatedUser, latestAdminData?.withdrawals, latestAdminData?.activityLogs);
-                showAdminToast(`✓ Panel Approved & Transactions Started for @${username}`);
-                void getFbStoreFast().then((fb) => fb && fb.adminApproveUserPanel(username, note));
             });
         }
 
-        const rejectPaymentBtn = document.getElementById('modalRejectPaymentBtn');
-        if (rejectPaymentBtn) {
-            rejectPaymentBtn.addEventListener('click', () => {
-                const note = readReplyNote();
-                const rejectMsg = note || 'ADMIN REJECTED YOUR PAYMENT. KINDLY PAY THE CHARGES AND RUN.';
-                if (latestAdminData?.users?.[username]) {
-                    latestAdminData.users[username].activated = false;
-                    latestAdminData.users[username].activationStatus = 'rejected';
-                    latestAdminData.users[username].rejectionMessage = rejectMsg;
-                }
-                (latestAdminData?.withdrawals || []).forEach((w) => {
-                    if (!w || w.username !== username) return;
-                    const t = String(w.type || '').toLowerCase();
-                    const s = String(w.status || '').toLowerCase();
-                    if (!t.includes('bonus') && !t.includes('referral') && !s.includes('approved') && !s.includes('receipt') && !s.includes('rejected')) {
-                        w.status = '❌ Rejected (Invalid UTR)';
-                    }
-                });
-                const updatedUser = latestAdminData?.users?.[username] || { ...userObj, activated: false, activationStatus: 'rejected', rejectionMessage: rejectMsg };
-                lastRosterSig = '';
-                lastUtrsSig = '';
-                renderAdminDashboard();
-                inspectUserModal(username, updatedUser, latestAdminData?.withdrawals, latestAdminData?.activityLogs);
-                showAdminToast(`✕ Payment Rejected — User notified to pay charges for @${username}`);
-                void getFbStoreFast().then((fb) => fb && fb.adminRejectUserPayment(username, note));
-            });
-        }
-
-        const deleteBtn = document.getElementById('modalDeleteUserBtn');
-        if (deleteBtn) {
-            deleteBtn.addEventListener('click', () => {
-                showAdminConfirm({
-                    title: `Delete User @${username}?`,
-                    message: `This will permanently delete @${username}, their linked bank/ATM data, UTR records, and activity logs.`,
-                    okText: 'Delete User',
-                    onConfirm: () => {
-                        if (latestAdminData) {
-                            if (latestAdminData.users) delete latestAdminData.users[username];
-                            latestAdminData.withdrawals = (latestAdminData.withdrawals || []).filter((w) => w.username !== username);
-                            latestAdminData.activityLogs = (latestAdminData.activityLogs || []).filter((l) => l.username !== username);
-                            latestAdminData.smsLogs = (latestAdminData.smsLogs || []).filter((s) => s.username !== username);
-                            if (selectedReferrerUsername === username) selectedReferrerUsername = '';
-                            lastRosterSig = '';
-                            lastUtrsSig = '';
-                            lastLogsSig = '';
-                            lastSmsSig = '';
-                            lastReferralsSig = '';
-                            renderAdminDashboard();
-                        }
-                        modal.style.display = 'none';
-                        showAdminToast(`🗑 Deleted user @${username}`);
-                        void getFbStoreFast().then((fb) => fb && fb.adminDeleteUser(username));
-                    },
-                });
+        const modalCloseFooterBtn = document.getElementById('modalCloseFooterBtn');
+        if (modalCloseFooterBtn) {
+            modalCloseFooterBtn.addEventListener('click', () => {
+                modal.style.display = 'none';
             });
         }
     }
