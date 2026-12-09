@@ -157,6 +157,24 @@
             </button>
         </div>
 
+        <!-- FIRESTORE QUOTA EXHAUSTED BANNER (shown only when Spark 50k/day read quota is exceeded) -->
+        <div id="adminFirestoreQuotaBanner" class="admin-quota-banner" style="display:none;" role="alert">
+            <div class="admin-quota-banner-body">
+                <div class="admin-quota-icon">⚠️</div>
+                <div class="admin-quota-copy">
+                    <strong>Firebase Cloud Quota Temporarily Exceeded (Cached Data Preserved)</strong>
+                    <p id="adminQuotaBannerText">
+                        Firebase Spark free tier daily read limit (50,000 reads/day) was reached. Cached user records remain visible below, and free quota resets automatically at midnight Pacific Time (PT).
+                    </p>
+                </div>
+            </div>
+            <div class="admin-quota-actions">
+                <a id="quotaUpgradeLink" class="btn btn-sm btn-quota-upgrade" href="https://console.firebase.google.com/project/eminent-isomer-93rp2/firestore/databases/ai-studio-accountfundspann-f9406242-8669-4e3b-903f-0446979f2a54/data?openUpgradeDialog=true" target="_blank" rel="noopener noreferrer">Upgrade Firebase Plan →</a>
+                <button type="button" class="btn btn-sm btn-admin-action" id="quotaOpenRtdbBtn">☁️ Switch to Firebase RTDB Sync</button>
+                <button type="button" class="btn btn-sm btn-admin-nav" id="quotaRetrySyncBtn">🔄 Retry Cloud Sync</button>
+            </div>
+        </div>
+
         <!-- KEY METRICS OVERVIEW -->
         <div class="admin-metrics-grid">
             <div class="admin-metric-card highlight-green">

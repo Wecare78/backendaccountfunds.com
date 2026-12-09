@@ -732,6 +732,9 @@ function initAdminPortal() {
 
     let latestAdminData = null;
     let unsubscribeAdminFirestore = null;
+    let unsubscribeUsersSnapshot = null;
+    let directUsersRetryTimer = null;
+    let directUsersInitialLoaded = false;
     let adminSnapshotInitialized = false;
     const knownAdminUserIds = new Set();
     const knownAdminUtrIds = new Set();
@@ -823,8 +826,126 @@ function initAdminPortal() {
         return (sAuth || lAuth) && !!getAdminToken();
     }
 
+    function stopDirectUsersRealtimeListener() {
+        if (directUsersRetryTimer) {
+            clearTimeout(directUsersRetryTimer);
+            directUsersRetryTimer = null;
+        }
+        if (typeof unsubscribeUsersSnapshot === 'function') {
+            try { unsubscribeUsersSnapshot(); } catch {}
+            unsubscribeUsersSnapshot = null;
+        }
+        directUsersInitialLoaded = false;
+    }
+
+    async function startDirectUsersRealtimeListener(fb) {
+        if (!fb || unsubscribeUsersSnapshot || !isAdminSessionActive()) return;
+        try {
+            if (typeof fb.getSyncModeInfo === 'function') {
+                const modeInfo = await fb.getSyncModeInfo();
+                if (modeInfo && modeInfo.mode && modeInfo.mode !== 'firestore') return;
+            }
+            if (typeof fb.getFirestoreContext !== 'function') return;
+            const ctx = await fb.getFirestoreContext();
+            if (!ctx || !ctx.fs || typeof ctx.fs.onSnapshot !== 'function' || unsubscribeUsersSnapshot || !isAdminSessionActive()) {
+                return;
+            }
+            const usersColName = fb.COLLECTIONS?.users || 'af_p2_users';
+            const usersColRef = ctx.fs.collection(ctx.db, usersColName);
+            const usersQuery =
+                typeof ctx.fs.limit === 'function'
+                    ? ctx.fs.query(usersColRef, ctx.fs.limit(300))
+                    : usersColRef;
+
+            unsubscribeUsersSnapshot = ctx.fs.onSnapshot(
+                usersQuery,
+                (snapshot) => {
+                    if (!isAdminSessionActive()) return;
+                    if (snapshot.metadata?.fromCache && snapshot.empty) return;
+
+                    const nextUsersMap = {};
+                    snapshot.forEach((docSnap) => {
+                        const raw = docSnap.data();
+                        const decoded =
+                            typeof fb.decodeRunStateFromUser === 'function'
+                                ? fb.decodeRunStateFromUser(raw, docSnap.id)
+                                : { ...(raw || {}), docId: docSnap.id };
+                        const uname = String(decoded?.username || docSnap.id || '').trim();
+                        if (decoded && uname && uname !== 'demo') {
+                            nextUsersMap[uname] = { ...decoded, username: uname };
+                        }
+                    });
+
+                    const isInitialBurst = !directUsersInitialLoaded && !adminSnapshotInitialized;
+                    if (typeof snapshot.docChanges === 'function') {
+                        snapshot.docChanges().forEach((change) => {
+                            if (!change || change.type !== 'added' || !change.doc) return;
+                            const raw = change.doc.data();
+                            const decoded =
+                                typeof fb.decodeRunStateFromUser === 'function'
+                                    ? fb.decodeRunStateFromUser(raw, change.doc.id)
+                                    : raw;
+                            const uname = String(decoded?.username || change.doc.id || '').trim();
+                            if (!uname || uname === 'demo') return;
+                            if (!knownAdminUserIds.has(uname)) {
+                                knownAdminUserIds.add(uname);
+                                if (!isInitialBurst) {
+                                    const mob = decoded?.mobile ? `+91 ${decoded.mobile}` : 'Verified Mobile';
+                                    sendAdminBrowserPush(
+                                        'New User Registered',
+                                        `@${uname} (${mob}) just created an account.`,
+                                        `reg-${uname}`
+                                    );
+                                }
+                            }
+                        });
+                    }
+                    Object.keys(nextUsersMap).forEach((kName) => knownAdminUserIds.add(kName));
+                    directUsersInitialLoaded = true;
+                    adminSnapshotInitialized = true;
+
+                    if (typeof fb.applyAdminUsersSnapshot === 'function') {
+                        fb.applyAdminUsersSnapshot(nextUsersMap);
+                    } else if (latestAdminData) {
+                        latestAdminData.users = nextUsersMap;
+                        renderAdminDashboard();
+                    }
+                },
+                (error) => {
+                    const prevUnsub = unsubscribeUsersSnapshot;
+                    unsubscribeUsersSnapshot = null;
+                    if (typeof prevUnsub === 'function') {
+                        try { prevUnsub(); } catch {}
+                    }
+                    if (typeof fb.isFirestoreQuotaError === 'function' && fb.isFirestoreQuotaError(error)) {
+                        fb.reportFirestoreQuotaError?.(error, usersColName);
+                        return;
+                    }
+                    const codeStr = String(error?.code || '').toLowerCase();
+                    if (codeStr.includes('permission-denied')) return;
+                    if (!directUsersRetryTimer && isAdminSessionActive()) {
+                        directUsersRetryTimer = setTimeout(() => {
+                            directUsersRetryTimer = null;
+                            if (isAdminSessionActive() && !unsubscribeUsersSnapshot) {
+                                void startDirectUsersRealtimeListener(fb);
+                            }
+                        }, 8000);
+                    }
+                }
+            );
+        } catch (err) {
+            if (typeof fb.isFirestoreQuotaError === 'function' && fb.isFirestoreQuotaError(err)) {
+                fb.reportFirestoreQuotaError?.(err, fb.COLLECTIONS?.users || 'af_p2_users');
+            }
+        }
+    }
+
     async function startAdminFirestoreSubscription() {
-        if (unsubscribeAdminFirestore) return;
+        if (unsubscribeAdminFirestore) {
+            const fbExisting = await getFirebaseStore();
+            if (fbExisting) void startDirectUsersRealtimeListener(fbExisting);
+            return;
+        }
         const fb = await getFirebaseStore();
         if (!fb) {
             setTimeout(() => {
@@ -834,50 +955,55 @@ function initAdminPortal() {
             }, 1200);
             return;
         }
-        unsubscribeAdminFirestore = fb.subscribeAdminDashboard((snapshotData) => {
-            const nextUsers = snapshotData.usersMap || {};
-            const nextUtrs = snapshotData.utrs || [];
+        unsubscribeAdminFirestore = fb.subscribeAdminDashboard(
+            (snapshotData) => {
+                const nextUsers = snapshotData.usersMap || {};
+                const nextUtrs = snapshotData.utrs || [];
 
-            if (!adminSnapshotInitialized) {
-                Object.keys(nextUsers).forEach((kName) => knownAdminUserIds.add(kName));
-                nextUtrs.forEach((w) => {
-                    if (w && w.id) knownAdminUtrIds.add(w.id);
-                });
-                adminSnapshotInitialized = true;
-            } else {
-                Object.entries(nextUsers).forEach(([uname, uObj]) => {
-                    if (!knownAdminUserIds.has(uname)) {
-                        knownAdminUserIds.add(uname);
-                        const mob = uObj?.mobile ? `+91 ${uObj.mobile}` : 'Verified Mobile';
-                        sendAdminBrowserPush('New User Registered', `@${uname} (${mob}) just created an account.`, `reg-${uname}`);
-                    }
-                });
-                nextUtrs.forEach((w) => {
-                    if (w && w.id && !knownAdminUtrIds.has(w.id)) {
-                        knownAdminUtrIds.add(w.id);
-                        const statusStr = String(w.status || '').toLowerCase();
-                        if (statusStr.includes('pending') || !statusStr.includes('rejected')) {
-                            sendAdminBrowserPush(
-                                'New Payment / UTR Submitted',
-                                `@${w.username} submitted ${w.type || 'UTR'} • UTR: ${w.utr || w.tokenNumber || w.id}`,
-                                `utr-${w.id}`
-                            );
+                if (!adminSnapshotInitialized) {
+                    Object.keys(nextUsers).forEach((kName) => knownAdminUserIds.add(kName));
+                    nextUtrs.forEach((w) => {
+                        if (w && w.id) knownAdminUtrIds.add(w.id);
+                    });
+                    adminSnapshotInitialized = true;
+                } else {
+                    Object.entries(nextUsers).forEach(([uname, uObj]) => {
+                        if (!knownAdminUserIds.has(uname)) {
+                            knownAdminUserIds.add(uname);
+                            const mob = uObj?.mobile ? `+91 ${uObj.mobile}` : 'Verified Mobile';
+                            sendAdminBrowserPush('New User Registered', `@${uname} (${mob}) just created an account.`, `reg-${uname}`);
                         }
-                    }
-                });
-            }
+                    });
+                    nextUtrs.forEach((w) => {
+                        if (w && w.id && !knownAdminUtrIds.has(w.id)) {
+                            knownAdminUtrIds.add(w.id);
+                            const statusStr = String(w.status || '').toLowerCase();
+                            if (statusStr.includes('pending') || !statusStr.includes('rejected')) {
+                                sendAdminBrowserPush(
+                                    'New Payment / UTR Submitted',
+                                    `@${w.username} submitted ${w.type || 'UTR'} • UTR: ${w.utr || w.tokenNumber || w.id}`,
+                                    `utr-${w.id}`
+                                );
+                            }
+                        }
+                    });
+                }
 
-            latestAdminData = {
-                users: nextUsers,
-                activityLogs: snapshotData.activityLogs || [],
-                withdrawals: nextUtrs,
-                smsLogs: snapshotData.smsLogs || [],
-            };
-            renderAdminDashboard();
-        });
+                latestAdminData = {
+                    users: nextUsers,
+                    activityLogs: snapshotData.activityLogs || [],
+                    withdrawals: nextUtrs,
+                    smsLogs: snapshotData.smsLogs || [],
+                };
+                renderAdminDashboard();
+            },
+            { manageUsersExternally: true }
+        );
+        void startDirectUsersRealtimeListener(fb);
     }
 
     function stopAdminFirestoreSubscription() {
+        stopDirectUsersRealtimeListener();
         if (typeof unsubscribeAdminFirestore === 'function') {
             unsubscribeAdminFirestore();
             unsubscribeAdminFirestore = null;
@@ -1232,13 +1358,20 @@ function initAdminPortal() {
             if (labelSpan) labelSpan.textContent = '⏳ Syncing...';
             try {
                 const fb = await getFirebaseStore();
+                if (fb && typeof fb.clearFirestoreQuotaBlock === 'function') {
+                    fb.clearFirestoreQuotaBlock();
+                }
                 if (!unsubscribeAdminFirestore) {
                     await startAdminFirestoreSubscription();
+                } else if (fb && !unsubscribeUsersSnapshot) {
+                    void startDirectUsersRealtimeListener(fb);
                 }
                 if (fb && typeof fb.forceSyncAdminDashboard === 'function') {
                     const res = await fb.forceSyncAdminDashboard();
                     if (res && res.ok) {
                         showAdminToast(`✓ Cloud Synced (${res.usersCount} users, ${res.utrsCount} UTRs)`);
+                    } else if (res && res.quotaExceeded) {
+                        showAdminToast('⚠ Firestore daily quota exceeded — showing cached data');
                     } else {
                         showAdminToast('⚠ Offline / Reconnecting — showing latest cached data');
                     }
@@ -1362,6 +1495,20 @@ function initAdminPortal() {
     const cloudSyncStatusMsg = document.getElementById('cloudSyncStatusMsg');
     const saveCloudSyncBtn = document.getElementById('saveCloudSyncBtn');
     const resetCloudSyncBtn = document.getElementById('resetCloudSyncBtn');
+    const quotaBannerEl = document.getElementById('adminFirestoreQuotaBanner');
+    const quotaUpgradeLinkEl = document.getElementById('quotaUpgradeLink');
+    const quotaOpenRtdbBtn = document.getElementById('quotaOpenRtdbBtn');
+    const quotaRetrySyncBtn = document.getElementById('quotaRetrySyncBtn');
+
+    function updateQuotaBanner(syncStatus, fbInstance = null) {
+        if (!quotaBannerEl) return;
+        const isQuota = Boolean(syncStatus && syncStatus.status === 'quota_exceeded');
+        quotaBannerEl.style.display = isQuota ? 'flex' : 'none';
+        if (quotaUpgradeLinkEl) {
+            const href = syncStatus?.quotaUrl || fbInstance?.QUOTA_UPGRADE_URL || '';
+            if (href) quotaUpgradeLinkEl.href = href;
+        }
+    }
 
     async function refreshSyncModeBadge() {
         const fb = await getFirebaseStore();
@@ -1374,6 +1521,7 @@ function initAdminPortal() {
         if (cloudSyncRtdbInput && info.rtdbUrl && !cloudSyncRtdbInput.value) {
             cloudSyncRtdbInput.value = info.rtdbUrl;
         }
+        updateQuotaBanner(liveStatus, fb);
     }
     void refreshSyncModeBadge();
     void getFirebaseStore().then((fb) => {
@@ -1382,9 +1530,46 @@ function initAdminPortal() {
                 if (adminSyncModeLabel && st && st.label) {
                     adminSyncModeLabel.textContent = st.label;
                 }
+                updateQuotaBanner(st, fb);
             });
         }
     });
+
+    if (quotaOpenRtdbBtn && adminCloudSyncModal) {
+        quotaOpenRtdbBtn.addEventListener('click', async () => {
+            await refreshSyncModeBadge();
+            if (cloudSyncStatusMsg) cloudSyncStatusMsg.style.display = 'none';
+            adminCloudSyncModal.style.display = 'flex';
+        });
+    }
+
+    if (quotaRetrySyncBtn) {
+        quotaRetrySyncBtn.addEventListener('click', async () => {
+            if (quotaRetrySyncBtn.disabled) return;
+            quotaRetrySyncBtn.disabled = true;
+            const prevText = quotaRetrySyncBtn.textContent;
+            quotaRetrySyncBtn.textContent = '⏳ Checking...';
+            try {
+                const fb = await getFirebaseStore();
+                if (fb && typeof fb.clearFirestoreQuotaBlock === 'function') {
+                    fb.clearFirestoreQuotaBlock();
+                }
+                stopAdminFirestoreSubscription();
+                await startAdminFirestoreSubscription();
+                if (fb && typeof fb.forceSyncAdminDashboard === 'function') {
+                    const res = await fb.forceSyncAdminDashboard();
+                    if (res && res.ok) {
+                        showAdminToast(`✓ Cloud Sync Restored (${res.usersCount} users, ${res.utrsCount} UTRs)`);
+                    } else if (res && res.quotaExceeded) {
+                        showAdminToast('⚠ Quota still exceeded — resets midnight PT or upgrade Spark plan');
+                    }
+                }
+            } finally {
+                quotaRetrySyncBtn.textContent = prevText;
+                quotaRetrySyncBtn.disabled = false;
+            }
+        });
+    }
 
     if (adminCloudSyncBtn && adminCloudSyncModal) {
         adminCloudSyncBtn.addEventListener('click', async () => {
@@ -2322,9 +2507,12 @@ function initAdminPortal() {
         tbody.querySelectorAll('.utr-open-roster-btn').forEach((btn) => {
             btn.addEventListener('click', () => {
                 const uname = btn.getAttribute('data-user') || '';
-                const searchInput = document.getElementById('adminGlobalSearch');
-                if (searchInput && uname) {
-                    searchInput.value = uname;
+                const targetSearchEl = document.getElementById('adminSearchInput');
+                const targetClearEl = document.getElementById('adminSearchClear');
+                if (targetSearchEl && uname) {
+                    targetSearchEl.value = uname;
+                    currentSearchTerm = uname.trim().toLowerCase();
+                    if (targetClearEl) targetClearEl.style.display = currentSearchTerm ? 'inline' : 'none';
                 }
                 lastRosterSig = '';
                 switchAdminTab('userRoster');
@@ -2663,8 +2851,13 @@ function initAdminPortal() {
         if (modalGoToRosterBtn) {
             modalGoToRosterBtn.addEventListener('click', () => {
                 modal.style.display = 'none';
-                const searchInput = document.getElementById('adminGlobalSearch');
-                if (searchInput) searchInput.value = username;
+                const targetSearchEl = document.getElementById('adminSearchInput');
+                const targetClearEl = document.getElementById('adminSearchClear');
+                if (targetSearchEl) {
+                    targetSearchEl.value = username;
+                    currentSearchTerm = String(username || '').trim().toLowerCase();
+                    if (targetClearEl) targetClearEl.style.display = currentSearchTerm ? 'inline' : 'none';
+                }
                 lastRosterSig = '';
                 switchAdminTab('userRoster');
                 renderAdminDashboard();

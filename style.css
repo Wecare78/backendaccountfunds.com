@@ -7403,6 +7403,75 @@ body.admin-body.app-shell-body .admin-gatekeeper-card .fintech-card-hero {
     }
 }
 
+/* Firestore Quota Exceeded Alert Banner */
+.admin-quota-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    margin-bottom: 18px;
+    padding: 14px 18px;
+    border-radius: 14px;
+    background: linear-gradient(135deg, rgba(120, 53, 15, 0.36), rgba(30, 41, 59, 0.92));
+    border: 1px solid rgba(251, 191, 36, 0.45);
+    box-shadow: 0 10px 26px rgba(2, 6, 23, 0.42);
+}
+
+.admin-quota-banner-body {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    flex: 1 1 360px;
+    min-width: 0;
+}
+
+.admin-quota-icon {
+    font-size: 1.45rem;
+    line-height: 1;
+    flex-shrink: 0;
+    margin-top: 2px;
+}
+
+.admin-quota-copy strong {
+    display: block;
+    color: #fde68a;
+    font-size: 0.94rem;
+    font-weight: 800;
+    margin-bottom: 4px;
+}
+
+.admin-quota-copy p {
+    margin: 0;
+    color: #e2e8f0;
+    font-size: 0.82rem;
+    line-height: 1.45;
+}
+
+.admin-quota-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.btn-quota-upgrade {
+    background: linear-gradient(135deg, #f59e0b, #d97706);
+    color: #0f172a;
+    font-weight: 800;
+    border: none;
+    text-decoration: none;
+    padding: 7px 13px;
+    border-radius: 9px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+}
+
+.btn-quota-upgrade:hover {
+    filter: brightness(1.08);
+}
+
 @media print {
     .app-topbar,
     .app-nav-drawer,
