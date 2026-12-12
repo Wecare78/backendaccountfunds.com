@@ -164,7 +164,7 @@
                 <div class="admin-quota-copy">
                     <strong>Firebase Cloud Quota Temporarily Exceeded (Cached Data Preserved)</strong>
                     <p id="adminQuotaBannerText">
-                        Firebase Spark free tier daily read limit (50,000 reads/day) was reached. Cached user records remain visible below, and free quota resets automatically at midnight Pacific Time (PT).
+                        Firebase Spark free tier daily read limit (50,000 reads/day) was reached. Cached user records remain visible below. Upgrade your Firebase Spark plan to Blaze or switch to an independent Firebase Realtime Database URL to resume instant live sync.
                     </p>
                 </div>
             </div>
@@ -550,8 +550,8 @@
                 </div>
                 <div class="admin-modal-body" style="display:flex;flex-direction:column;gap:14px;">
                     <div style="background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.25);padding:12px;border-radius:10px;font-size:0.85rem;color:#cbd5e1;line-height:1.5;">
-                        <strong>Current Mode:</strong> <span id="cloudSyncCurrentModeText">Cloud Firestore Live Sync</span><br>
-                        <small style="color:#94a3b8;">Cloud Firestore real-time sync is active by default across separate GitHub Pages deployments and devices. Optionally override with a custom Firebase Realtime Database URL below.</small>
+                        <strong>Current Mode:</strong> <span id="cloudSyncCurrentModeText">Cloud Live Sync</span><br>
+                        <small style="color:#94a3b8;">Connected by default via Cloud Firestore across separate GitHub Pages repositories. Optionally override with a custom Firebase Realtime Database URL below.</small>
                     </div>
                     <div class="form-group" style="margin:0;">
                         <label for="cloudSyncRtdbInput" style="color:#e2e8f0;">Custom Firebase Realtime Database URL (Optional Override)</label>
@@ -560,7 +560,7 @@
                     <div id="cloudSyncStatusMsg" class="message" style="display:none;margin:0;"></div>
                     <div style="display:flex;gap:10px;flex-wrap:wrap;">
                         <button type="button" class="btn btn-success" id="saveCloudSyncBtn" style="flex:1;">Save Override</button>
-                        <button type="button" class="btn btn-secondary" id="resetCloudSyncBtn" style="flex:1;">Use Default Firestore Sync</button>
+                        <button type="button" class="btn btn-secondary" id="resetCloudSyncBtn" style="flex:1;">Use Default Cloud Sync</button>
                     </div>
                 </div>
             </div>

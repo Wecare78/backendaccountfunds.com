@@ -1515,11 +1515,14 @@ function initAdminPortal() {
         if (!fb || typeof fb.getSyncModeInfo !== 'function') return;
         const info = await fb.getSyncModeInfo();
         const liveStatus = typeof fb.getSyncStatus === 'function' ? fb.getSyncStatus() : null;
-        const badgeLabel = (liveStatus && liveStatus.label) || info.label || 'Cloud Firestore Live Sync';
+        const badgeLabel = (liveStatus && liveStatus.label) || info.label || 'Cloud Live Sync';
         if (adminSyncModeLabel) adminSyncModeLabel.textContent = badgeLabel;
         if (cloudSyncCurrentModeText) cloudSyncCurrentModeText.textContent = info.label || badgeLabel;
         if (cloudSyncRtdbInput && info.rtdbUrl && !cloudSyncRtdbInput.value) {
             cloudSyncRtdbInput.value = info.rtdbUrl;
+        }
+        if (resetCloudSyncBtn) {
+            resetCloudSyncBtn.textContent = 'Use Default Cloud Sync';
         }
         updateQuotaBanner(liveStatus, fb);
     }
@@ -1614,7 +1617,7 @@ function initAdminPortal() {
             if (fb && typeof fb.clearCloudConfig === 'function') fb.clearCloudConfig();
             if (cloudSyncRtdbInput) cloudSyncRtdbInput.value = '';
             if (cloudSyncStatusMsg) {
-                cloudSyncStatusMsg.textContent = 'Switched back to default Cloud Firestore Live Sync.';
+                cloudSyncStatusMsg.textContent = 'Switched back to default Cloud Live Sync.';
                 cloudSyncStatusMsg.className = 'message success';
                 cloudSyncStatusMsg.style.display = 'block';
             }

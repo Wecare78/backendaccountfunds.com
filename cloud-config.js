@@ -1,12 +1,8 @@
 /**
  * Independent Cloud Sync Configuration (GitHub Pages Ready — Zero AI Studio Dependency)
  *
- * Uses Cloud Firestore directly via official Google Firebase Web SDK (CDN ESM)
- * so both your Main Customer GitHub Pages branch and your separate Admin Panel
- * GitHub Pages branch share real-time live data across all devices.
- *
- * Optional: You can also switch to a Firebase Realtime Database URL via
- * `rtdbUrl` below or inside the Admin Panel -> "Cloud Sync" dialog.
+ * Pre-configured with Cloud Firestore (cross-site GitHub Pages live sync).
+ * You may optionally add a Firebase Realtime Database URL (`rtdbUrl`) for standalone RTDB sync.
  */
 const CLOUD_CONFIG = {
   mode: 'firestore', // 'firestore' | 'rtdb' | 'standalone'
